@@ -68,6 +68,7 @@ func TestLoggerConcurrentInit(t *testing.T) {
 	logFile = filepath.Join(t.TempDir(), "test.log")
 	logInitOnce = sync.Once{}
 	loggerFile = nil
+	logWriter = nil
 	logger = nil
 	args.Debug = true
 	defer func() { args.Debug = false; logClose() }()
@@ -96,6 +97,7 @@ func TestLoggerDebugDisabled(t *testing.T) {
 	logFile = filepath.Join(t.TempDir(), "test.log")
 	logInitOnce = sync.Once{}
 	loggerFile = nil
+	logWriter = nil
 	logger = nil
 	args.Debug = false
 
@@ -117,6 +119,7 @@ func captureLogs(t *testing.T, write func()) (string, string) {
 	originalLogFile := logFile
 	originalLogger := logger
 	originalLoggerFile := loggerFile
+	originalLogWriter := logWriter
 	console, err := os.CreateTemp(t.TempDir(), "console")
 	if err != nil {
 		t.Fatal(err)
@@ -127,12 +130,14 @@ func captureLogs(t *testing.T, write func()) (string, string) {
 		logFile = originalLogFile
 		logger = originalLogger
 		loggerFile = originalLoggerFile
+		logWriter = originalLogWriter
 		console.Close()
 	}()
 	var debug bytes.Buffer
 	args.Debug = true
 	os.Stdout = console
 	loggerFile = console // Prevent initLogger from opening the user's real log.
+	logWriter = nil
 	logger = log.New(&debug, "", 0)
 
 	write()
@@ -144,4 +149,42 @@ func captureLogs(t *testing.T, write func()) (string, string) {
 		t.Fatal(err)
 	}
 	return stdout.String(), debug.String()
+}
+
+// closing the log while another goroutine writes must not race on the
+// underlying *os.File (regression test for the signal-handler logClose;
+// run with -race to verify)
+func TestLoggerConcurrentClose(t *testing.T) {
+	logFile = filepath.Join(t.TempDir(), "test.log")
+	logInitOnce = sync.Once{}
+	loggerFile = nil
+	logWriter = nil
+	logger = nil
+	args.Debug = true
+	defer func() { args.Debug = false }()
+
+	Log.Debug("init")
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 500; i++ {
+			Log.Debug("write %d", i)
+		}
+	}()
+
+	logClose()
+	<-done
+
+	// writes after close must not panic - the guarded writer returns
+	// os.ErrClosed which the log package discards
+	Log.Debug("after close")
+}
+
+// logClose without an initialized logger must be a no-op
+func TestLogCloseUninitialized(t *testing.T) {
+	loggerFile = nil
+	logWriter = nil
+	logger = nil
+	logClose()
 }
