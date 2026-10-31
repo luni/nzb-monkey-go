@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -56,6 +57,56 @@ func TestInitLoggerWritesToConfiguredPath(t *testing.T) {
 	data, err := os.ReadFile(path)
 	if err != nil || !strings.Contains(string(data), "test log entry") {
 		t.Fatalf("log contents = %q, error = %v", data, err)
+	}
+}
+
+// debug logging must initialize the log file exactly once, even from
+// concurrent goroutines (regression test for the init data race; run
+// with -race to verify)
+func TestLoggerConcurrentInit(t *testing.T) {
+	// redirect the log file into a temp dir and reset globals
+	logFile = filepath.Join(t.TempDir(), "test.log")
+	logInitOnce = sync.Once{}
+	loggerFile = nil
+	logger = nil
+	args.Debug = true
+	defer func() { args.Debug = false; logClose() }()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(n int) {
+			defer wg.Done()
+			Log.Debug("concurrent debug %d", n)
+			Log.Info("concurrent info %d", n)
+		}(i)
+	}
+	wg.Wait()
+
+	if loggerFile == nil {
+		t.Fatal("log file was not initialized")
+	}
+	if _, err := os.Stat(logFile); err != nil {
+		t.Errorf("log file %q does not exist: %v", logFile, err)
+	}
+}
+
+// with debug disabled nothing is written to a file
+func TestLoggerDebugDisabled(t *testing.T) {
+	logFile = filepath.Join(t.TempDir(), "test.log")
+	logInitOnce = sync.Once{}
+	loggerFile = nil
+	logger = nil
+	args.Debug = false
+
+	Log.Debug("should not be logged")
+	Log.Info("console only")
+
+	if loggerFile != nil {
+		t.Error("log file was initialized despite debug being disabled")
+	}
+	if _, err := os.Stat(logFile); !os.IsNotExist(err) {
+		t.Error("log file exists despite debug being disabled")
 	}
 }
 

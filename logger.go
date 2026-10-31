@@ -61,7 +61,9 @@ func logEntry(logType string, logText string, vars ...interface{}) {
 	// init logger once if debug is enabled
 	if args.Debug {
 		logInitOnce.Do(func() {
-			initLogger(logFile)
+			if loggerFile == nil {
+				initLogger(logFile)
+			}
 		})
 	}
 
