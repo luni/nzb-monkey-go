@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"github.com/acarl005/stripansi"
 	"github.com/fatih/color"
@@ -21,9 +22,10 @@ type Logger struct {
 
 // global error logger variables
 var (
-	loggerFile *os.File
-	logger     *log.Logger
-	Log        = Logger{
+	loggerFile  *os.File
+	logger      *log.Logger
+	logInitOnce sync.Once
+	Log         = Logger{
 		Error: logError,
 		Warn:  logWarn,
 		Info:  logInfo,
@@ -56,9 +58,11 @@ func logDebug(logText string, vars ...interface{}) {
 func logEntry(logType string, logText string, vars ...interface{}) {
 	message := fmt.Sprintf(logText, vars...)
 
-	// init logger if nil
-	if args.Debug && loggerFile == nil {
-		initLogger(logFile)
+	// init logger once if debug is enabled
+	if args.Debug {
+		logInitOnce.Do(func() {
+			initLogger(logFile)
+		})
 	}
 
 	// log error
