@@ -6,7 +6,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"math"
 	"net"
 	"os"
 	"path/filepath"
@@ -19,299 +18,6 @@ import (
 	"github.com/Tensai75/nntpPool"
 )
 
-func TestCacheFileName(t *testing.T) {
-	name := cacheFileName(100, 200)
-	if name != "00000000000000000100-00000000000000000200.ov.gz" {
-		t.Fatalf("unexpected cache file name: %s", name)
-	}
-}
-
-func TestCacheGroupDirSanitizes(t *testing.T) {
-	dir := cacheGroupDir("/tmp/root", "alt.binaries.a51")
-	if filepath.Base(dir) != "alt.binaries.a51" {
-		t.Fatalf("unexpected group dir: %s", dir)
-	}
-	dir = cacheGroupDir("/tmp/root", "we:ird/gr*up")
-	if filepath.Base(dir) != "we_ird_gr_up" {
-		t.Fatalf("unexpected sanitized group dir: %s", dir)
-	}
-}
-
-func writeCacheFile(t *testing.T, dir string, first uint, last uint, lines []string) string {
-	t.Helper()
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir, cacheFileName(first, last))
-	f, err := os.Create(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gz := gzip.NewWriter(f)
-	for _, l := range lines {
-		if _, err := gz.Write([]byte(l + "\n")); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := gz.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return path
-}
-
-func TestListCacheIntervals(t *testing.T) {
-	dir := t.TempDir()
-	writeCacheFile(t, dir, 200, 300, nil)
-	writeCacheFile(t, dir, 100, 150, nil)
-	// non-matching files are ignored
-	if err := os.WriteFile(filepath.Join(dir, "garbage.txt"), []byte("x"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, "bad-name.ov.gz"), []byte("x"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	ivs := listCacheIntervals(dir)
-	if len(ivs) != 2 {
-		t.Fatalf("expected 2 intervals, got %d", len(ivs))
-	}
-	if ivs[0].first != 100 || ivs[0].last != 150 || ivs[1].first != 200 || ivs[1].last != 300 {
-		t.Fatalf("unexpected intervals: %+v", ivs)
-	}
-}
-
-func TestUncoveredRanges(t *testing.T) {
-	tests := []struct {
-		name      string
-		first     uint
-		last      uint
-		intervals []overviewInterval
-		want      []messageRange
-	}{
-		{"no cache", 100, 200, nil, []messageRange{{100, 200}}},
-		{"fully covered", 100, 200, []overviewInterval{{first: 50, last: 250}}, nil},
-		{"exact cover", 100, 200, []overviewInterval{{first: 100, last: 200}}, nil},
-		{"head gap", 100, 200, []overviewInterval{{first: 150, last: 200}}, []messageRange{{100, 149}}},
-		{"tail gap", 100, 200, []overviewInterval{{first: 100, last: 150}}, []messageRange{{151, 200}}},
-		{"middle covered", 100, 300, []overviewInterval{{first: 150, last: 250}}, []messageRange{{100, 149}, {251, 300}}},
-		{"two files", 100, 300, []overviewInterval{{first: 100, last: 150}, {first: 250, last: 300}}, []messageRange{{151, 249}}},
-		{"overlapping files", 100, 300, []overviewInterval{{first: 100, last: 250}, {first: 200, last: 280}}, []messageRange{{281, 300}}},
-		{"disjoint file before", 100, 200, []overviewInterval{{first: 10, last: 50}}, []messageRange{{100, 200}}},
-		{"adjacent files", 100, 300, []overviewInterval{{first: 100, last: 200}, {first: 201, last: 300}}, nil},
-	}
-	for _, tc := range tests {
-		got := uncoveredRanges(tc.first, tc.last, tc.intervals)
-		if len(got) != len(tc.want) {
-			t.Fatalf("%s: expected %d gaps, got %v", tc.name, len(tc.want), got)
-		}
-		for i := range got {
-			if got[i] != tc.want[i] {
-				t.Fatalf("%s: gap %d = %v, want %v", tc.name, i, got[i], tc.want[i])
-			}
-		}
-	}
-}
-
-func TestEffectiveReadRanges(t *testing.T) {
-	intervals := []overviewInterval{
-		{first: 100, last: 200, file: "a"},
-		{first: 150, last: 250, file: "b"},
-		{first: 400, last: 500, file: "c"},
-	}
-	eff := effectiveReadRanges(120, 260, intervals)
-	if len(eff) != 2 {
-		t.Fatalf("expected 2 effective ranges, got %v", eff)
-	}
-	if eff["a"] != (messageRange{120, 200}) {
-		t.Fatalf("unexpected effective range for a: %v", eff["a"])
-	}
-	if eff["b"] != (messageRange{201, 250}) {
-		t.Fatalf("unexpected effective range for b (shadowed part skipped): %v", eff["b"])
-	}
-}
-
-func TestArticleNumber(t *testing.T) {
-	if n := articleNumber("12345\tsubj\tfrom\tdate\tid\tref\t10\t5"); n != 12345 {
-		t.Fatalf("expected 12345, got %d", n)
-	}
-	if n := articleNumber("no-tab-here"); n != 0 {
-		t.Fatalf("expected 0, got %d", n)
-	}
-	if n := articleNumber("abc\tsubj"); n != 0 {
-		t.Fatalf("expected 0, got %d", n)
-	}
-}
-
-func TestOverviewCacheWriter(t *testing.T) {
-	dir := t.TempDir()
-	w, err := newOverviewCacheWriter(dir, 100, 150)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := w.WriteLine("100\tsub\tfrom\tdate\tid\tref\t1\t1"); err != nil {
-		t.Fatal(err)
-	}
-	if err := w.finish(); err != nil {
-		t.Fatal(err)
-	}
-	// file is visible in the cache listing
-	ivs := listCacheIntervals(dir)
-	if len(ivs) != 1 || ivs[0].first != 100 || ivs[0].last != 150 {
-		t.Fatalf("cache file not registered: %v", ivs)
-	}
-	// content roundtrips through gzip
-	f, err := os.Open(ivs[0].file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sc := bufio.NewScanner(gz)
-	var lines []string
-	for sc.Scan() {
-		lines = append(lines, sc.Text())
-	}
-	if len(lines) != 1 || lines[0] != "100\tsub\tfrom\tdate\tid\tref\t1\t1" {
-		t.Fatalf("unexpected cached lines: %v", lines)
-	}
-}
-
-func TestOverviewCacheWriterAbort(t *testing.T) {
-	dir := t.TempDir()
-	w, err := newOverviewCacheWriter(dir, 100, 150)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := w.WriteLine("100\tsub\tfrom\tdate\tid\tref\t1\t1"); err != nil {
-		t.Fatal(err)
-	}
-	w.abort()
-	// no temp or cache files left behind
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, e := range entries {
-		t.Fatalf("unexpected file after abort: %s", e.Name())
-	}
-}
-
-func TestEvictCache(t *testing.T) {
-	dir := t.TempDir()
-	old := writeCacheFile(t, dir, 100, 150, []string{"100\ta\tb\tc\td\te\t1\t1"})
-	time.Sleep(10 * time.Millisecond)
-	newer := writeCacheFile(t, dir, 200, 250, []string{"200\ta\tb\tc\td\te\t1\t1"})
-	info, err := os.Stat(newer)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// cap equal to the newest file's size: oldest must go, newest stays
-	evictCache(dir, info.Size())
-	if _, err := os.Stat(old); !os.IsNotExist(err) {
-		t.Fatal("oldest cache file was not evicted")
-	}
-	ivs := listCacheIntervals(dir)
-	if len(ivs) != 1 || ivs[0].first != 200 {
-		t.Fatalf("unexpected remaining cache: %v", ivs)
-	}
-	// a generous cap keeps everything
-	evictCache(dir, 1<<30)
-	if len(listCacheIntervals(dir)) != 1 {
-		t.Fatal("cache file evicted despite sufficient cap")
-	}
-}
-
-func TestCompactCacheDir(t *testing.T) {
-	dir := t.TempDir()
-	l1 := writeCacheFile(t, dir, 100, 150, []string{"100\ta\tb\tc\td\te\t1\t1"})
-	l2 := writeCacheFile(t, dir, 151, 200, []string{"151\ta\tb\tc\td\te\t1\t1"})
-	l3 := writeCacheFile(t, dir, 201, 250, []string{"201\ta\tb\tc\td\te\t1\t1"})
-	// overlapping file must NOT be merged into the run
-	writeCacheFile(t, dir, 140, 160, []string{"140\ta\tb\tc\td\te\t1\t1"})
-
-	compactCacheDir(dir, math.MaxInt64)
-
-	ivs := listCacheIntervals(dir)
-	if len(ivs) != 2 {
-		t.Fatalf("expected 2 files after compaction, got %v", ivs)
-	}
-	var merged *overviewInterval
-	for i, iv := range ivs {
-		if iv.first == 100 && iv.last == 250 {
-			merged = &ivs[i]
-		}
-	}
-	if merged == nil {
-		t.Fatalf("adjacent files were not merged: %v", ivs)
-	}
-	for _, f := range []string{l1, l2, l3} {
-		if _, err := os.Stat(f); !os.IsNotExist(err) {
-			t.Fatalf("source file %s still exists after merge", f)
-		}
-	}
-	// merged gzip stream contains all three members' lines
-	f, err := os.Open(merged.file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
-	if err != nil {
-		t.Fatal(err)
-	}
-	sc := bufio.NewScanner(gz)
-	var lines []string
-	for sc.Scan() {
-		lines = append(lines, sc.Text())
-	}
-	if len(lines) != 3 {
-		t.Fatalf("expected 3 lines from merged stream, got %v", lines)
-	}
-}
-
-func TestCompactCacheDirMaxMergedSize(t *testing.T) {
-	dir := t.TempDir()
-	writeCacheFile(t, dir, 100, 150, []string{"100\ta\tb\tc\td\te\t1\t1"})
-	writeCacheFile(t, dir, 151, 200, []string{"151\ta\tb\tc\td\te\t1\t1"})
-	writeCacheFile(t, dir, 201, 250, []string{"201\ta\tb\tc\td\te\t1\t1"})
-	writeCacheFile(t, dir, 251, 300, []string{"251\ta\tb\tc\td\te\t1\t1"})
-
-	// bound the merge so only the first two files fit into one group - the
-	// remaining adjacent files form a second merged file instead of one big
-	// file that eviction would have to drop entirely
-	size := int64(0)
-	if fi, err := os.Stat(filepath.Join(dir, cacheFileName(100, 150))); err == nil {
-		size = fi.Size()
-	}
-	compactCacheDir(dir, size*2)
-
-	ivs := listCacheIntervals(dir)
-	if len(ivs) != 2 {
-		t.Fatalf("expected 2 bounded merged files, got %v", ivs)
-	}
-	if ivs[0].first != 100 || ivs[0].last != 200 || ivs[1].first != 201 || ivs[1].last != 300 {
-		t.Fatalf("unexpected merge boundaries: %v", ivs)
-	}
-}
-
-func TestCompactCacheDirOverlapping(t *testing.T) {
-	dir := t.TempDir()
-	writeCacheFile(t, dir, 100, 150, []string{"100\ta\tb\tc\td\te\t1\t1"})
-	writeCacheFile(t, dir, 140, 200, []string{"140\ta\tb\tc\td\te\t1\t1"})
-
-	compactCacheDir(dir, math.MaxInt64)
-
-	// overlapping files are not strictly adjacent -> untouched
-	if got := len(listCacheIntervals(dir)); got != 2 {
-		t.Fatalf("expected overlapping files untouched, got %d files", got)
-	}
-}
-
 // fakeNNTPServer implements the minimal NNTP subset used by the pool: greeting,
 // AUTHINFO, MODE, GROUP, DATE and OVER for a fixed message range.
 type fakeNNTPServer struct {
@@ -319,6 +25,14 @@ type fakeNNTPServer struct {
 	overRanges  atomic.Int64
 	overLog     chan string
 	overHandler func(first, last int) []string
+	// group low/high article numbers reported by the GROUP command -
+	// atomic because tests may grow the high-water mark mid-scan
+	groupLow  atomic.Int64
+	groupHigh atomic.Int64
+	// overResponder, when set, takes over writing the OVER response
+	// completely (including the terminator) - used to simulate broken
+	// transfers
+	overResponder atomic.Value
 	// stallPrefix, when non-empty, makes the server go silent once it
 	// receives a command starting with the prefix - it keeps the connection
 	// open and drains client input but never answers again.
@@ -336,6 +50,8 @@ func newFakeNNTPServer(t *testing.T, overHandler func(first, last int) []string)
 		overLog:     make(chan string, 100),
 		overHandler: overHandler,
 	}
+	s.groupLow.Store(1)
+	s.groupHigh.Store(100000)
 	s.stallPrefix.Store("")
 	go s.serve()
 	t.Cleanup(func() {
@@ -389,7 +105,7 @@ func (s *fakeNNTPServer) handleConn(conn net.Conn) {
 			fmt.Fprintf(conn, "101 capabilities\r\n.\r\n")
 		case strings.HasPrefix(upper, "GROUP"):
 			groupSelected = true
-			fmt.Fprintf(conn, "211 1000 1 1000 %s\r\n", strings.TrimSpace(cmd[5:]))
+			fmt.Fprintf(conn, "211 1000 %d %d %s\r\n", s.groupLow.Load(), s.groupHigh.Load(), strings.TrimSpace(cmd[5:]))
 		case strings.HasPrefix(upper, "OVER ") || strings.HasPrefix(upper, "XOVER "):
 			// a real server requires a selected group before overview queries
 			if !groupSelected {
@@ -409,6 +125,10 @@ func (s *fakeNNTPServer) handleConn(conn net.Conn) {
 			if len(rangeParts) == 2 {
 				last, _ = strconv.Atoi(rangeParts[1])
 			}
+			if responder, _ := s.overResponder.Load().(func(net.Conn, int, int)); responder != nil {
+				responder(conn, first, last)
+				continue
+			}
 			fmt.Fprintf(conn, "224 overview follows\r\n")
 			for _, line := range s.overHandler(first, last) {
 				fmt.Fprintf(conn, "%s\r\n", line)
@@ -426,6 +146,22 @@ func (s *fakeNNTPServer) handleConn(conn net.Conn) {
 // overviewLine builds a minimal RFC 3977 overview line.
 func overviewLine(num int, subject string, from string, msgid string, bytes int) string {
 	return fmt.Sprintf("%d\t%s\t%s\t%s\t%s\t\t%d\t10", num, subject, from, "Sat, 25 Jan 2025 12:00:00 +0100", msgid, bytes)
+}
+
+// noiseHandler generates one noise line per article, with needles at the
+// given article numbers.
+func noiseHandler(needles map[int]string) func(first, last int) []string {
+	return func(first, last int) []string {
+		var lines []string
+		for i := first; i <= last; i++ {
+			subject := fmt.Sprintf("noise-%d [01/01] - \"noise-%d.part01.rar\" yEnc (1/1)", i, i)
+			if needle, ok := needles[i]; ok {
+				subject = needle
+			}
+			lines = append(lines, overviewLine(i, subject, "poster@example.com", fmt.Sprintf("<%d@x>", i), 100))
+		}
+		return lines
+	}
 }
 
 func testPool(t *testing.T, port uint32) nntpPool.ConnectionPool {
@@ -450,23 +186,76 @@ func testPool(t *testing.T, port uint32) nntpPool.ConnectionPool {
 	return pool
 }
 
-func TestCachedScanFetchesAndCaches(t *testing.T) {
-	// serve 300 messages; two of them contain the needle
-	server := newFakeNNTPServer(t, func(first, last int) []string {
-		var lines []string
-		for i := first; i <= last; i++ {
-			subject := fmt.Sprintf("noise-%d [01/01] - \"noise-%d.part01.rar\" yEnc (1/1)", i, i)
-			if i == 120 || i == 260 {
-				subject = fmt.Sprintf("cache-needle [01/01] - \"cache-needle-%d.part01.rar\" yEnc (1/1)", i)
-			}
-			lines = append(lines, overviewLine(i, subject, "poster@example.com", fmt.Sprintf("<%d@x>", i), 100))
-		}
-		return lines
-	})
-	pool := testPool(t, server.port())
-	cacheDir := filepath.Join(t.TempDir(), "alt.binaries.test")
+var (
+	testServerKey = namespaceKey("testserver:119")
+	testGroup     = "alt.binaries.test"
+	testGroupKey  = namespaceKey(testGroup)
+)
 
-	scan := newCachedScan(context.Background(), pool, "alt.binaries.test", cacheDir, "cache-needle", 100, 4, 0, 5, math.MaxInt64, nil)
+func testLocalBackend(t *testing.T) *localCacheBackend {
+	t.Helper()
+	backend, err := newLocalCacheBackend(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return backend
+}
+
+func newTestScan(ctx context.Context, pool nntpPool.ConnectionPool, backend cacheBackend, header string, ttl time.Duration) *cachedScan {
+	return newCachedScan(ctx, pool, testGroup, backend, testServerKey, testGroupKey, ttl, header, 4, 0, 5, nil)
+}
+
+// publishTestObject writes a gzipped block object through the backend's
+// staging+publish path and returns the resulting object.
+func publishTestObject(t *testing.T, backend cacheBackend, block uint64, dateStr string, lines []string) cacheObject {
+	t.Helper()
+	obj, err := backend.publish(context.Background(), testServerKey, testGroupKey, block, dateStr, writeGzStaging(t, backend, lines))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return obj
+}
+
+// blockLines generates count noise lines starting at article first.
+func blockLines(first, count int) []string {
+	var lines []string
+	for i := first; i < first+count; i++ {
+		lines = append(lines, overviewLine(i, fmt.Sprintf("noise-%d [01/01] - \"noise-%d.part01.rar\" yEnc (1/1)", i, i), "poster@example.com", fmt.Sprintf("<%d@x>", i), 100))
+	}
+	return lines
+}
+
+func groupObjects(t *testing.T, backend cacheBackend) []cacheObject {
+	t.Helper()
+	objects, err := backend.listGroup(context.Background(), testServerKey, testGroupKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return objects
+}
+
+func drainOverLog(s *fakeNNTPServer) []string {
+	var requested []string
+	for {
+		select {
+		case r := <-s.overLog:
+			requested = append(requested, r)
+		default:
+			return requested
+		}
+	}
+}
+
+func TestCachedScanFetchesAndCaches(t *testing.T) {
+	needles := map[int]string{
+		120: "cache-needle [01/01] - \"cache-needle-120.part01.rar\" yEnc (1/1)",
+		260: "cache-needle [01/01] - \"cache-needle-260.part01.rar\" yEnc (1/1)",
+	}
+	server := newFakeNNTPServer(t, noiseHandler(needles))
+	pool := testPool(t, server.port())
+	backend := testLocalBackend(t)
+
+	scan := newTestScan(context.Background(), pool, backend, "cache-needle", 0)
 	nzbFiles, err := scan.run(100, 300)
 	if err != nil {
 		t.Fatalf("scan failed: %v", err)
@@ -477,48 +266,40 @@ func TestCachedScanFetchesAndCaches(t *testing.T) {
 	if len(nzbFiles) != 1 || len(nzbFiles[0].Files) != 2 {
 		t.Fatalf("expected 1 NZB with 2 files, got %+v", nzbFiles)
 	}
+	// only in-window lines count as progress even though the full block
+	// of 19999 articles was transferred
 	if scan.messagesRead.Load() != 201 {
 		t.Fatalf("expected 201 messages processed, got %d", scan.messagesRead.Load())
 	}
-	// the fetched ranges are now cached
-	ivs := listCacheIntervals(cacheDir)
-	total := uint(0)
-	for _, iv := range ivs {
-		total += iv.last - iv.first + 1
+	// the activity counter must have observed the whole transfer
+	if scan.activity.Load() < 19999 {
+		t.Fatalf("expected activity for the full block transfer, got %d", scan.activity.Load())
 	}
-	if total < 201 {
-		t.Fatalf("expected >= 201 cached messages, got %d", total)
+	// block 0 must have been published
+	objects := groupObjects(t, backend)
+	if len(objects) != 1 || objects[0].block != 0 {
+		t.Fatalf("expected exactly one cache object for block 0, got %+v", objects)
 	}
 }
 
 func TestCachedScanServesFromCache(t *testing.T) {
-	server := newFakeNNTPServer(t, func(first, last int) []string {
-		var lines []string
-		for i := first; i <= last; i++ {
-			subject := fmt.Sprintf("noise-%d [01/01] - \"noise-%d.part01.rar\" yEnc (1/1)", i, i)
-			if i == 120 {
-				subject = "first-needle [01/01] - \"first-needle.part01.rar\" yEnc (1/1)"
-			}
-			if i == 140 {
-				subject = "second-needle [01/01] - \"second-needle.part01.rar\" yEnc (1/1)"
-			}
-			lines = append(lines, overviewLine(i, subject, "poster@example.com", fmt.Sprintf("<%d@x>", i), 100))
-		}
-		return lines
-	})
+	needles := map[int]string{
+		120: "first-needle [01/01] - \"first-needle.part01.rar\" yEnc (1/1)",
+		140: "second-needle [01/01] - \"second-needle.part01.rar\" yEnc (1/1)",
+	}
+	server := newFakeNNTPServer(t, noiseHandler(needles))
 	pool := testPool(t, server.port())
-	cacheDir := filepath.Join(t.TempDir(), "alt.binaries.test")
+	backend := testLocalBackend(t)
 
-	// first run fills the cache
-	scan := newCachedScan(context.Background(), pool, "alt.binaries.test", cacheDir, "first-needle", 100, 4, 0, 5, math.MaxInt64, nil)
+	scan := newTestScan(context.Background(), pool, backend, "first-needle", 0)
 	if _, err := scan.run(100, 200); err != nil {
 		t.Fatalf("first scan failed: %v", err)
 	}
 	server.overRanges.Store(0)
 
-	// second run over the same range with a DIFFERENT needle - must be served
-	// entirely from the cache without any new OVER request
-	scan2 := newCachedScan(context.Background(), pool, "alt.binaries.test", cacheDir, "second-needle", 100, 4, 0, 5, math.MaxInt64, nil)
+	// second run over the same range with a DIFFERENT needle - must be
+	// served entirely from the cache without any new OVER request
+	scan2 := newTestScan(context.Background(), pool, backend, "second-needle", 0)
 	nzbFiles, err := scan2.run(100, 200)
 	if err != nil {
 		t.Fatalf("cached scan failed: %v", err)
@@ -537,85 +318,285 @@ func TestCachedScanServesFromCache(t *testing.T) {
 	}
 }
 
-func TestCachedScanPartialCoverage(t *testing.T) {
-	var requested []string
-	server := newFakeNNTPServer(t, func(first, last int) []string {
-		var lines []string
-		for i := first; i <= last; i++ {
-			subject := fmt.Sprintf("noise-%d [01/01] - \"noise-%d.part01.rar\" yEnc (1/1)", i, i)
-			lines = append(lines, overviewLine(i, subject, "poster@example.com", fmt.Sprintf("<%d@x>", i), 100))
-		}
-		return lines
-	})
-	pool := testPool(t, server.port())
-	cacheDir := filepath.Join(t.TempDir(), "alt.binaries.test")
-
-	// seed the cache with [100,150]
-	var seed []string
-	for i := 100; i <= 150; i++ {
-		seed = append(seed, overviewLine(i, fmt.Sprintf("noise-%d [01/01] - \"noise-%d.part01.rar\" yEnc (1/1)", i, i), "poster@example.com", fmt.Sprintf("<%d@x>", i), 100))
+// TestCachedScanRoundOutwardCachesOutOfWindow verifies that the rounded-out
+// block transfer caches out-of-window lines without letting them into the
+// results or progress - and a later wider scan is served from that cache.
+func TestCachedScanRoundOutwardCachesOutOfWindow(t *testing.T) {
+	needles := map[int]string{
+		15000: "wide-needle [01/01] - \"wide-needle.part01.rar\" yEnc (1/1)",
 	}
-	writeCacheFile(t, cacheDir, 100, 150, seed)
+	server := newFakeNNTPServer(t, noiseHandler(needles))
+	pool := testPool(t, server.port())
+	backend := testLocalBackend(t)
 
-	scan := newCachedScan(context.Background(), pool, "alt.binaries.test", cacheDir, "nothing-matches", 100, 4, 0, 5, math.MaxInt64, nil)
-	if _, err := scan.run(100, 250); err != nil {
+	// scan1: window [100,300] - the needle at 15000 is inside block 0 but
+	// outside the window and must neither match nor count
+	scan := newTestScan(context.Background(), pool, backend, "wide-needle", 0)
+	nzbFiles, err := scan.run(100, 300)
+	if err != nil {
 		t.Fatalf("scan failed: %v", err)
 	}
-	// drain the request log after the scan completed
-	drain := true
-	for drain {
-		select {
-		case r := <-server.overLog:
-			requested = append(requested, r)
-		default:
-			drain = false
-		}
+	if len(nzbFiles) != 0 {
+		t.Fatalf("out-of-window needle must not match, got %+v", nzbFiles)
 	}
-	// only the uncovered range [151,250] may have been fetched (step=100 -> one chunk)
-	if len(requested) != 1 || requested[0] != "151-250" {
-		t.Fatalf("expected exactly one OVER request for 151-250, got %v", requested)
+	if scan.messagesRead.Load() != 201 {
+		t.Fatalf("expected 201 in-window messages, got %d", scan.messagesRead.Load())
 	}
-	if scan.cachedRead.Load() != 51 {
-		t.Fatalf("expected 51 cache-served messages, got %d", scan.cachedRead.Load())
+	server.overRanges.Store(0)
+
+	// scan2: wider window [100,16000] still inside block 0 - the needle
+	// must now be found entirely from cache
+	scan2 := newTestScan(context.Background(), pool, backend, "wide-needle", 0)
+	nzbFiles, err = scan2.run(100, 16000)
+	if err != nil {
+		t.Fatalf("second scan failed: %v", err)
+	}
+	if got := server.overRanges.Load(); got != 0 {
+		t.Fatalf("expected 0 OVER requests on cache hit, got %d", got)
+	}
+	if len(nzbFiles) != 1 || len(nzbFiles[0].Files) != 1 {
+		t.Fatalf("expected the needle from the rounded-out cache, got %+v", nzbFiles)
 	}
 }
 
-func TestCachedScanNoDuplicateSegmentsOnOverlap(t *testing.T) {
-	server := newFakeNNTPServer(t, func(first, last int) []string {
-		return nil // never reached - everything must come from cache
-	})
+// TestCachedScanHighWaterEdgeNotCached verifies that the block containing the
+// group's high-water mark is fetched uncached and re-fetched on later scans.
+func TestCachedScanHighWaterEdgeNotCached(t *testing.T) {
+	server := newFakeNNTPServer(t, noiseHandler(nil))
+	server.groupHigh.Store(25000) // block 1 straddles the high-water mark
 	pool := testPool(t, server.port())
-	cacheDir := filepath.Join(t.TempDir(), "alt.binaries.test")
+	backend := testLocalBackend(t)
 
-	// two overlapping files covering [100,150] both contain the needle at 120
-	mkLines := func(from, to int) []string {
+	scan := newTestScan(context.Background(), pool, backend, "nothing", 0)
+	if _, err := scan.run(15000, 25000); err != nil {
+		t.Fatalf("scan failed: %v", err)
+	}
+	requested := drainOverLog(server)
+	// block 0 fetched completely, block 1 only as uncached edge up to the
+	// scan window end
+	if len(requested) != 2 {
+		t.Fatalf("expected 2 OVER requests, got %v", requested)
+	}
+	var fullBlock, edge bool
+	for _, r := range requested {
+		if r == "1-19999" {
+			fullBlock = true
+		}
+		if r == "20000-25000" {
+			edge = true
+		}
+	}
+	if !fullBlock || !edge {
+		t.Fatalf("expected requests 1-19999 and 20000-25000, got %v", requested)
+	}
+	// only block 0 may be cached
+	objects := groupObjects(t, backend)
+	if len(objects) != 1 || objects[0].block != 0 {
+		t.Fatalf("expected only block 0 cached, got %+v", objects)
+	}
+
+	// a second scan re-fetches the edge - it was never cached
+	server.overRanges.Store(0)
+	scan2 := newTestScan(context.Background(), pool, backend, "nothing", 0)
+	if _, err := scan2.run(15000, 25000); err != nil {
+		t.Fatalf("second scan failed: %v", err)
+	}
+	requested = drainOverLog(server)
+	if len(requested) != 1 || requested[0] != "20000-25000" {
+		t.Fatalf("expected exactly the edge re-fetch 20000-25000, got %v", requested)
+	}
+}
+
+// TestCachedScanGrowingHighWater verifies that articles appearing later in
+// the open-ended block are found by a subsequent scan - they must never be
+// hidden by a stale cache entry.
+func TestCachedScanGrowingHighWater(t *testing.T) {
+	server := newFakeNNTPServer(t, nil)
+	server.groupHigh.Store(25000)
+	// the handler respects the current high-water mark: articles beyond
+	// it do not exist yet
+	server.overHandler = func(first, last int) []string {
 		var lines []string
-		for i := from; i <= to; i++ {
+		high := int(server.groupHigh.Load())
+		for i := first; i <= last && i <= high; i++ {
 			subject := fmt.Sprintf("noise-%d [01/01] - \"noise-%d.part01.rar\" yEnc (1/1)", i, i)
-			if i == 120 {
-				subject = "dup-needle [01/01] - \"dup-needle.part01.rar\" yEnc (1/1)"
+			if i == 26000 {
+				subject = "growth-needle [01/01] - \"growth-needle.part01.rar\" yEnc (1/1)"
 			}
 			lines = append(lines, overviewLine(i, subject, "poster@example.com", fmt.Sprintf("<%d@x>", i), 100))
 		}
 		return lines
 	}
-	writeCacheFile(t, cacheDir, 100, 150, mkLines(100, 150))
-	writeCacheFile(t, cacheDir, 120, 160, mkLines(120, 160))
+	pool := testPool(t, server.port())
+	backend := testLocalBackend(t)
 
-	scan := newCachedScan(context.Background(), pool, "alt.binaries.test", cacheDir, "dup-needle", 100, 4, 0, 5, math.MaxInt64, nil)
-	nzbFiles, err := scan.run(100, 160)
+	scan := newTestScan(context.Background(), pool, backend, "growth-needle", 0)
+	nzbFiles, err := scan.run(15000, 25000)
+	if err != nil {
+		t.Fatalf("first scan failed: %v", err)
+	}
+	if len(nzbFiles) != 0 {
+		t.Fatalf("needle must not exist yet, got %+v", nzbFiles)
+	}
+
+	// the group grows: articles up to 45000 appear, including the needle
+	server.groupHigh.Store(45000)
+	scan2 := newTestScan(context.Background(), pool, backend, "growth-needle", 0)
+	nzbFiles, err = scan2.run(15000, 30000)
+	if err != nil {
+		t.Fatalf("second scan failed: %v", err)
+	}
+	if len(nzbFiles) != 1 || len(nzbFiles[0].Files) != 1 {
+		t.Fatalf("expected the needle from the grown group, got %+v", nzbFiles)
+	}
+	// block 1 is now fully inside the bounds and must have been cached
+	var block1 bool
+	for _, obj := range groupObjects(t, backend) {
+		if obj.block == 1 {
+			block1 = true
+		}
+	}
+	if !block1 {
+		t.Fatal("expected block 1 to be cached after it entered the group bounds")
+	}
+}
+
+// TestCachedScanEmptyBlockCached verifies that a complete but empty block
+// response is a valid cacheable object served without re-fetching later.
+func TestCachedScanEmptyBlockCached(t *testing.T) {
+	server := newFakeNNTPServer(t, func(first, last int) []string {
+		return nil // the group has no articles in any requested range
+	})
+	pool := testPool(t, server.port())
+	backend := testLocalBackend(t)
+
+	scan := newTestScan(context.Background(), pool, backend, "nothing", 0)
+	nzbFiles, err := scan.run(100, 300)
+	if err != nil {
+		t.Fatalf("scan failed: %v", err)
+	}
+	if len(nzbFiles) != 0 {
+		t.Fatalf("expected no results, got %+v", nzbFiles)
+	}
+	objects := groupObjects(t, backend)
+	if len(objects) != 1 || objects[0].block != 0 {
+		t.Fatalf("expected the empty block to be cached, got %+v", objects)
+	}
+	// the advisory date of an empty block is the fallback
+	if !strings.Contains(filepath.Base(objects[0].key), ".d00000000.") {
+		t.Fatalf("expected d00000000 advisory date, got %s", objects[0].key)
+	}
+
+	server.overRanges.Store(0)
+	scan2 := newTestScan(context.Background(), pool, backend, "nothing", 0)
+	if _, err := scan2.run(100, 300); err != nil {
+		t.Fatalf("second scan failed: %v", err)
+	}
+	if got := server.overRanges.Load(); got != 0 {
+		t.Fatalf("expected the empty block served from cache, got %d OVER requests", got)
+	}
+}
+
+// TestCachedScanCorruptCacheObjectRefetched verifies that a corrupt cache
+// object is treated as a miss: the block is re-fetched and results are
+// complete without duplicates.
+func TestCachedScanCorruptCacheObjectRefetched(t *testing.T) {
+	needles := map[int]string{
+		120: "corrupt-needle [01/01] - \"corrupt-needle.part01.rar\" yEnc (1/1)",
+	}
+	server := newFakeNNTPServer(t, noiseHandler(needles))
+	pool := testPool(t, server.port())
+	backend := testLocalBackend(t)
+
+	// seed a truncated gzip object for block 0
+	dir := filepath.Join(backend.root, testServerKey, testGroupKey)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	corrupt := filepath.Join(dir, blockKey(0, "20250125", "0123456789abcdef"))
+	if err := os.WriteFile(corrupt, []byte("\x1f\x8b\x08\x00\x00\x00\x00\x00 truncated"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	scan := newTestScan(context.Background(), pool, backend, "corrupt-needle", 0)
+	nzbFiles, err := scan.run(100, 300)
 	if err != nil {
 		t.Fatalf("scan failed: %v", err)
 	}
 	if len(nzbFiles) != 1 || len(nzbFiles[0].Files) != 1 {
-		t.Fatalf("expected exactly 1 file, got %+v", nzbFiles)
+		t.Fatalf("expected the needle from the re-fetch, got %+v", nzbFiles)
 	}
-	// the message at 120 must appear only once despite being in both files
 	if got := len(nzbFiles[0].Files[0].Segments); got != 1 {
-		t.Fatalf("expected 1 segment, got %d", got)
+		t.Fatalf("expected exactly 1 segment (no duplicates), got %d", got)
 	}
-	if got := server.overRanges.Load(); got != 0 {
-		t.Fatalf("expected no OVER requests, got %d", got)
+	if scan.messagesRead.Load() != 201 {
+		t.Fatalf("expected exactly 201 counted messages (no double counting), got %d", scan.messagesRead.Load())
+	}
+	// the corrupt object must be gone, replaced by the fresh generation
+	if _, err := os.Stat(corrupt); !os.IsNotExist(err) {
+		t.Fatal("corrupt cache object was not removed")
+	}
+	var found bool
+	for _, obj := range groupObjects(t, backend) {
+		if obj.block == 0 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("expected a fresh cache object for block 0")
+	}
+}
+
+// TestCachedScanInterruptedFetchRetry verifies that a transfer dying
+// mid-stream is retried without partial results or premature publication.
+func TestCachedScanInterruptedFetchRetry(t *testing.T) {
+	needles := map[int]string{
+		120: "retry-needle [01/01] - \"retry-needle.part01.rar\" yEnc (1/1)",
+	}
+	server := newFakeNNTPServer(t, noiseHandler(needles))
+	pool := testPool(t, server.port())
+	backend := testLocalBackend(t)
+
+	// the first OVER request dies after 50 lines without a terminator
+	var interrupted atomic.Int64
+	server.overResponder.Store(func(conn net.Conn, first, last int) {
+		if interrupted.Add(1) == 1 {
+			fmt.Fprintf(conn, "224 overview follows\r\n")
+			handler := noiseHandler(needles)
+			for _, line := range handler(first, first+49) {
+				fmt.Fprintf(conn, "%s\r\n", line)
+			}
+			conn.Close() // abrupt death mid-transfer
+			return
+		}
+		fmt.Fprintf(conn, "224 overview follows\r\n")
+		for _, line := range noiseHandler(needles)(first, last) {
+			fmt.Fprintf(conn, "%s\r\n", line)
+		}
+		fmt.Fprintf(conn, ".\r\n")
+	})
+
+	scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "retry-needle", 4, 2, 5, nil)
+	nzbFiles, err := scan.run(100, 300)
+	if err != nil {
+		t.Fatalf("scan failed: %v", err)
+	}
+	if len(nzbFiles) != 1 || len(nzbFiles[0].Files) != 1 {
+		t.Fatalf("expected the needle after retry, got %+v", nzbFiles)
+	}
+	// no partial results or progress from the interrupted attempt
+	if scan.messagesRead.Load() != 201 {
+		t.Fatalf("expected exactly 201 messages, got %d", scan.messagesRead.Load())
+	}
+	// exactly one valid object - the interrupted attempt published nothing
+	objects := groupObjects(t, backend)
+	if len(objects) != 1 {
+		t.Fatalf("expected exactly 1 cache object, got %d", len(objects))
+	}
+	// no leftover staging files
+	entries, _ := os.ReadDir(backend.stagingDir())
+	for _, e := range entries {
+		t.Fatalf("unexpected staging file left behind: %s", e.Name())
 	}
 }
 
@@ -628,10 +609,10 @@ func TestCachedScanStalledOverviewFailsInsteadOfHanging(t *testing.T) {
 	server := newFakeNNTPServer(t, nil)
 	server.stallPrefix.Store("OVER ")
 	pool := testPool(t, server.port())
-	cacheDir := filepath.Join(t.TempDir(), "alt.binaries.test")
+	backend := testLocalBackend(t)
 
 	// timeoutSeconds=1 -> command timeout of 3s, retries=0 -> a single attempt
-	scan := newCachedScan(context.Background(), pool, "alt.binaries.test", cacheDir, "needle", 100, 4, 0, 1, math.MaxInt64, nil)
+	scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "needle", 4, 0, 1, nil)
 	done := make(chan error, 1)
 	go func() {
 		_, err := scan.run(100, 200)
@@ -670,9 +651,9 @@ func TestCachedScanPoolAcquireTimeout(t *testing.T) {
 		}
 	}()
 	pool := testPool(t, uint32(listener.Addr().(*net.TCPAddr).Port))
-	cacheDir := filepath.Join(t.TempDir(), "alt.binaries.test")
+	backend := testLocalBackend(t)
 
-	scan := newCachedScan(context.Background(), pool, "alt.binaries.test", cacheDir, "needle", 100, 4, 0, 5, math.MaxInt64, nil)
+	scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "needle", 4, 0, 5, nil)
 	scan.acquireTimeout = 500 * time.Millisecond
 	done := make(chan error, 1)
 	go func() {
@@ -687,4 +668,103 @@ func TestCachedScanPoolAcquireTimeout(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("scan hung waiting for a pooled connection - regression")
 	}
+}
+
+// TestCachedScanConcurrentScans verifies that two scans sharing one cache
+// both produce complete correct results even when they overlap - concurrent
+// publications create separate generations but never corrupt either scan.
+func TestCachedScanConcurrentScans(t *testing.T) {
+	needles := map[int]string{
+		120: "conc-needle [01/01] - \"conc-needle.part01.rar\" yEnc (1/1)",
+	}
+	server := newFakeNNTPServer(t, noiseHandler(needles))
+	pool := testPool(t, server.port())
+	backend := testLocalBackend(t)
+
+	type scanResult struct {
+		files int
+		err   error
+	}
+	results := make(chan scanResult, 2)
+	for i := range 2 {
+		go func(i int) {
+			scan := newTestScan(context.Background(), pool, backend, "conc-needle", 0)
+			nzbFiles, err := scan.run(100, 300)
+			files := 0
+			if len(nzbFiles) > 0 {
+				files = len(nzbFiles[0].Files)
+			}
+			results <- scanResult{files, err}
+		}(i)
+	}
+	for range 2 {
+		r := <-results
+		if r.err != nil {
+			t.Fatalf("concurrent scan failed: %v", r.err)
+		}
+		if r.files != 1 {
+			t.Fatalf("expected the needle in every concurrent scan, got %d files", r.files)
+		}
+	}
+}
+
+// TestCachedScanNamespaceIsolation verifies that objects of a different
+// server or group are never served - article numbers are per-server and
+// cross-server reuse would silently poison results.
+func TestCachedScanNamespaceIsolation(t *testing.T) {
+	needles := map[int]string{
+		120: "iso-needle [01/01] - \"iso-needle.part01.rar\" yEnc (1/1)",
+	}
+	server := newFakeNNTPServer(t, noiseHandler(needles))
+	pool := testPool(t, server.port())
+	backend := testLocalBackend(t)
+
+	// seed the block fully - but under a DIFFERENT server identity
+	foreignServer := namespaceKey("other-server:119")
+	tmp := writeGzStaging(t, backend, blockLines(1, 19999))
+	if _, err := backend.publish(context.Background(), foreignServer, testGroupKey, 0, "20250125", tmp); err != nil {
+		t.Fatal(err)
+	}
+	// and under a different group of the same server
+	tmp = writeGzStaging(t, backend, blockLines(1, 19999))
+	if _, err := backend.publish(context.Background(), testServerKey, namespaceKey("alt.other.group"), 0, "20250125", tmp); err != nil {
+		t.Fatal(err)
+	}
+
+	scan := newTestScan(context.Background(), pool, backend, "iso-needle", 0)
+	nzbFiles, err := scan.run(100, 300)
+	if err != nil {
+		t.Fatalf("scan failed: %v", err)
+	}
+	// the foreign objects must be ignored: fetched fresh from the server
+	if server.overRanges.Load() == 0 {
+		t.Fatal("foreign cache objects must not be served - expected OVER requests")
+	}
+	if len(nzbFiles) != 1 || len(nzbFiles[0].Files) != 1 {
+		t.Fatalf("expected the needle, got %+v", nzbFiles)
+	}
+	if scan.cachedRead.Load() != 0 {
+		t.Fatalf("no line may come from foreign namespaces, got %d", scan.cachedRead.Load())
+	}
+}
+
+func writeGzStaging(t *testing.T, backend cacheBackend, lines []string) string {
+	t.Helper()
+	tmp, err := os.CreateTemp(backend.stagingDir(), ".fetch-*.tmp")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(tmp)
+	for _, l := range lines {
+		if _, err := gz.Write([]byte(l + "\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := gz.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := tmp.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return tmp.Name()
 }

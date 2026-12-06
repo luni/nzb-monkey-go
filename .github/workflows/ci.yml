@@ -60,3 +60,39 @@ jobs:
 
       - name: Build ${{ matrix.os-arch.os }}/${{ matrix.os-arch.arch }}
         run: GOOS=${{ matrix.os-arch.os }} GOARCH=${{ matrix.os-arch.arch }} go build -o /dev/null .
+
+  s3-integration:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+
+      # pinned SeaweedFS image; started directly with docker because service
+      # containers cannot pass the 'mini' subcommand arguments
+      - name: Start SeaweedFS
+        run: |
+          docker run -d --name seaweedfs -p 8333:8333 chrislusf/seaweedfs:4.55 mini -s3.port=8333
+          for i in $(seq 1 60); do
+            if curl -sf -o /dev/null http://127.0.0.1:8333/; then
+              echo "seaweedfs ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "seaweedfs did not become ready in time"
+          docker logs seaweedfs
+          exit 1
+
+      - name: S3 integration tests
+        env:
+          NZB_TEST_S3_ENDPOINT: http://127.0.0.1:8333
+        run: go test -race -run 'TestS3' -v -timeout 5m ./...
+
+      - name: Stop SeaweedFS
+        if: always()
+        run: docker rm -f seaweedfs || true

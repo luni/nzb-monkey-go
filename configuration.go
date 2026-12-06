@@ -123,6 +123,15 @@ type DirectSearch struct {
 	Cache                      bool   `ini:"cache"`
 	CachePath                  string `ini:"cache_path"`
 	CacheSize                  int    `ini:"cache_size"`
+	CacheBackend               string `ini:"cache_backend"`
+	CacheTTL                   int    `ini:"cache_ttl"`
+	CacheS3Endpoint            string `ini:"cache_s3_endpoint"`
+	CacheS3Region              string `ini:"cache_s3_region"`
+	CacheS3Bucket              string `ini:"cache_s3_bucket"`
+	CacheS3Prefix              string `ini:"cache_s3_prefix"`
+	CacheS3AccessKey           string `ini:"cache_s3_access_key"`
+	CacheS3SecretKey           string `ini:"cache_s3_secret_key"`
+	CacheS3PathStyle           bool   `ini:"cache_s3_path_style"`
 }
 
 // configuration structure
@@ -167,6 +176,15 @@ func loadConfig() {
 			Cache:                      false,
 			CachePath:                  "",
 			CacheSize:                  500,
+			CacheBackend:               "local",
+			CacheTTL:                   0,
+			CacheS3Endpoint:            "",
+			CacheS3Region:              "us-east-1",
+			CacheS3Bucket:              "",
+			CacheS3Prefix:              "nzb-monkey-go",
+			CacheS3AccessKey:           "",
+			CacheS3SecretKey:           "",
+			CacheS3PathStyle:           true,
 		},
 		Sabnzbd: SABnzbd{
 			UseServerCreds: true,
