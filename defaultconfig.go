@@ -227,6 +227,28 @@ cache = false
 # Path of the overview cache directory (default = system cache dir, e.g. ~/.cache/nzb-monkey-go)
 cache_path = ""
 # Maximum size of the overview cache in MB (default = 500); oldest entries are removed first
+# (applies to the local backend only)
 cache_size = 500
+# Cache backend: "local" (default) or "s3" for S3-compatible object storage
+cache_backend = "local"
+# Hours after publication when a cached block expires and is re-fetched
+# (default = 0 = never expire)
+cache_ttl = 0
+# S3 endpoint override for S3-compatible storage (e.g. garage, seaweedfs);
+# empty means the AWS default endpoint for the region
+cache_s3_endpoint = ""
+# S3 region (default = us-east-1; garage often uses "garage")
+cache_s3_region = "us-east-1"
+# S3 bucket for the cache (required for cache_backend = "s3")
+cache_s3_bucket = ""
+# Key prefix inside the bucket (default = nzb-monkey-go)
+cache_s3_prefix = "nzb-monkey-go"
+# S3 credentials - note they are stored in plaintext here; prefer bucket
+# policies restricted to this bucket
+cache_s3_access_key = ""
+cache_s3_secret_key = ""
+# Use path-style bucket addressing (required for garage/seaweedfs and most
+# S3-compatible storage; AWS S3 also accepts it)
+cache_s3_path_style = true
 `, "\n")
 }

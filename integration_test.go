@@ -172,6 +172,9 @@ func TestIntegrationDirectsearchToExecute(t *testing.T) {
 		}
 		return lines
 	})
+	// a small group: the uncached library scanner crawls the whole window in
+	// step-sized chunks, so it must stay tiny
+	server.groupHigh.Store(1000)
 	// parse the date the fake server emits so the nzblnk date matches
 	probe := overviewLine(1, "x", "y", "z", 1)
 	parsed, err := time.Parse("Mon, 02 Jan 2006 15:04:05 -0700", strings.Split(probe, "\t")[3])
@@ -213,6 +216,23 @@ boundaries_scanner_tolerance = 60
 	}
 }
 
+// countCacheObjects counts published v2 block objects anywhere under the
+// cache root.
+func countCacheObjects(t *testing.T, cacheDir string) int {
+	t.Helper()
+	count := 0
+	_ = filepath.Walk(filepath.Join(cacheDir, cacheLayoutVersion), func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		if _, _, _, ok := parseBlockKey(info.Name()); ok {
+			count++
+		}
+		return nil
+	})
+	return count
+}
+
 // TestIntegrationDirectsearchCacheHit runs the directsearch pipeline twice
 // with the cache enabled: the second run must serve the whole scan range from
 // the local cache and only fetch the small boundary-probe overviews over NNTP.
@@ -234,6 +254,9 @@ func TestIntegrationDirectsearchCacheHit(t *testing.T) {
 		}
 		return lines
 	})
+	// exactly one block of articles: block 0 is fully inside the group
+	// bounds and therefore cacheable - required for the cache to populate
+	server.groupHigh.Store(int64(cacheBlockSize) - 1)
 	probe := overviewLine(1, "x", "y", "z", 1)
 	parsed, _ := time.Parse("Mon, 02 Jan 2006 15:04:05 -0700", strings.Split(probe, "\t")[3])
 	unixDate := parsed.Unix()
@@ -273,7 +296,7 @@ cache_size = 100
 	if firstRunMessages < 1000 {
 		t.Fatalf("expected the message scan to fetch 1000 overviews, got %d\n%s", firstRunMessages, out)
 	}
-	if len(listCacheIntervals(cacheGroupDir(cacheDir, "alt.binaries.test"))) == 0 {
+	if countCacheObjects(t, cacheDir) == 0 {
 		t.Fatal("first run did not populate the cache")
 	}
 
@@ -286,7 +309,7 @@ cache_size = 100
 		t.Fatalf("cached run fetched %d overviews - expected fewer than the uncached %d\n%s",
 			overMessages.Load(), firstRunMessages, out)
 	}
-	if !strings.Contains(out, "served from local cache") {
+	if !strings.Contains(out, "served from cache") {
 		t.Fatalf("expected cache hit message in output:\n%s", out)
 	}
 	assertSavedNzb(t, saveDir)

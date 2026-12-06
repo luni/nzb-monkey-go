@@ -65,23 +65,92 @@ See the [configuration reference](configuration.md#directsearch) for all keys.
 
 ## Overview cache
 
-Directsearch can keep a local cache of already scanned overview data so subsequent
-searches skip message ranges that were downloaded before:
+Directsearch can cache downloaded overview data so subsequent searches skip
+message ranges that were downloaded before:
 
 ```ini
 [DIRECTSEARCH]
 cache = true
-cache_path = ""     # defaults to the OS user cache dir (e.g. ~/.cache/nzb-monkey-go)
-cache_size = 500    # maximum cache size in MB
+cache_backend = "local"   # local (default) or s3
+cache_path = ""           # local backend only: defaults to the OS user cache dir
+cache_size = 500          # local backend only: maximum cache size in MB
+cache_ttl = 0             # hours after publication a cached block expires (0 = never)
 ```
 
-- The cache stores raw overview data per message range (gzip compressed), so cached
-  ranges are reused for **any** search term - not only for repeated identical
-  searches.
-- Partial reuse is supported: if a search only partially overlaps cached ranges,
-  just the missing gaps are fetched from the server.
-- When the size limit is reached, the oldest ranges are evicted first.
-- As a rule of thumb, 500 MB covers roughly 20-25 million message headers (one or
-  two full scans of a busy group); use 1 GB or more if you regularly scan several
-  high-traffic groups.
-- `~/` at the start of `cache_path` is expanded to your home directory.
+- The cache stores raw overview data (gzip compressed), so cached ranges are
+  reused for **any** search term - not only for repeated identical searches.
+- The cache is organized in fixed blocks of 20,000 article numbers, aligned in
+  the article-number space of the group. Blocks are immutable, never merged and
+  never overlap, which keeps eviction granular and makes the format safe to
+  share between machines.
+- Fetches are rounded outward to full block boundaries: articles outside your
+  search window are downloaded once and cached, but they never affect results
+  or progress - a later overlapping search is served entirely from the cache.
+- **Freshness limitation:** a block is only cached when it lies completely
+  inside the group's current article bounds. The block containing the
+  high-water mark (where new articles keep appearing) and the low edge are
+  always fetched fresh. Articles that the server fills into cached blocks
+  later, or removes from them, can remain stale until the block expires or is
+  evicted - the same limitation the cache has always had. Set `cache_ttl` to
+  bound this staleness; with the default `0`, indefinitely stale data is
+  possible.
+- `cache_ttl` counts hours since the block was **published to the cache**, not
+  since the articles were posted. It does not know your provider's retention -
+  it bounds cache memory/disk usage and worst-case staleness, nothing more.
+- Cache data is namespaced by a hash of the exact server host:port and group
+  name, so data is never shared across servers or groups (article numbers are
+  per-server - reuse would silently corrupt results). If your provider resets
+  article numbering on the same host/port, delete its namespace in the cache.
+- The cache never affects correctness of a scan beyond the staleness caveat
+  above: corrupt or unreadable cache data is treated as a miss and re-fetched,
+  and cache failures degrade to uncached scanning with a warning instead of
+  failing the search.
+- `step` does not apply to cached scans: complete cacheable blocks are always
+  fetched as one request of 20,000 articles. `step` still governs the non-cache
+  scanner.
+- The `cache` layout changed in this version. Files of the previous cache
+  format are removed automatically on startup (only strictly recognized cache
+  files - unrelated files in the cache directory are never touched).
+
+### Local backend
+
+The default backend stores the cache below `cache_path` (OS user cache dir when
+empty, `~` is expanded). `cache_size` bounds the whole cache across all
+server/group namespaces; the oldest blocks are evicted first. As a rule of
+thumb, 500 MB covers roughly 20-25 million message headers.
+
+### S3 backend
+
+`cache_backend = "s3"` stores blocks in S3-compatible object storage, which
+allows sharing one cache between several machines:
+
+```ini
+[DIRECTSEARCH]
+cache = true
+cache_backend = "s3"
+cache_ttl = 720    # expire blocks 30 days after publication
+cache_s3_endpoint = "https://s3.example.com:3902"   # empty for AWS
+cache_s3_region = "garage"
+cache_s3_bucket = "nzb-cache"
+cache_s3_prefix = "nzb-monkey-go"
+cache_s3_access_key = "..."
+cache_s3_secret_key = "..."
+cache_s3_path_style = true
+```
+
+- Works with AWS S3 and S3-compatible storage such as garage or SeaweedFS
+  through the endpoint override. Most compatible implementations require
+  `cache_s3_path_style = true` (the default); AWS also accepts path style.
+- Bucket, access key and secret key are mandatory; for invalid or incomplete
+  S3 configuration the local backend is used instead (with a warning).
+- The credentials are stored in plaintext in the configuration file - prefer a
+  key pair restricted to this bucket. The backend needs the `s3:ListBucket`,
+  `s3:GetObject`, `s3:PutObject` and `s3:DeleteObject` permissions on the
+  bucket/prefix. Use HTTPS endpoints; HTTP endpoints expose the credentials.
+- Several machines can safely share the bucket: blocks are immutable, writes
+  never conflict, and each machine serves what others already scanned.
+- `cache_size` does not apply to S3 - use `cache_ttl` (and optionally a bucket
+  lifecycle policy as a supplement) to bound storage. Expiry is application
+  driven after scans, so unused prefixes can remain indefinitely.
+- Runtime S3 failures degrade to uncached scanning of the affected blocks -
+  the search itself never fails because of the cache.

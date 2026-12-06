@@ -212,6 +212,14 @@ See [Direct search](directsearch.md) for how it works and tuning advice.
 | `one_instance_only` | `true` | Only allow one direct search at a time (avoids exceeding the connection limit). |
 | `boundaries_scanner_step` | `500` | Step size of the boundary scan that locates the first/last message for the date range. |
 | `boundaries_scanner_tolerance` | `30` | Tolerance in seconds for the boundary scan to consider a date close enough. |
-| `cache` | `false` | Keep scanned overview data in a local cache - subsequent searches reuse it. |
-| `cache_path` | `""` | Cache directory; defaults to the OS user cache dir (e.g. `~/.cache/nzb-monkey-go`). `~/` is expanded. |
-| `cache_size` | `500` | Maximum cache size in MB; oldest ranges are evicted first. |
+| `cache` | `false` | Cache scanned overview data - subsequent searches reuse it. |
+| `cache_path` | `""` | Local backend: cache directory; defaults to the OS user cache dir (e.g. `~/.cache/nzb-monkey-go`). `~/` is expanded. |
+| `cache_size` | `500` | Local backend only: maximum cache size in MB; oldest blocks are evicted first. |
+| `cache_backend` | `"local"` | Cache backend: `local` or `s3`. |
+| `cache_ttl` | `0` | Hours after publication when a cached block expires (0 = never). Applies to both backends. |
+| `cache_s3_endpoint` | `""` | S3 endpoint override for S3-compatible storage (garage, SeaweedFS); empty for AWS. |
+| `cache_s3_region` | `"us-east-1"` | S3 region (e.g. `garage` for garage). |
+| `cache_s3_bucket` | `""` | S3 bucket - required for the S3 backend. |
+| `cache_s3_prefix` | `"nzb-monkey-go"` | Key prefix inside the bucket. |
+| `cache_s3_access_key` / `cache_s3_secret_key` | `""` | S3 credentials - required for the S3 backend, stored in plaintext. |
+| `cache_s3_path_style` | `true` | Path-style bucket addressing (required by most S3-compatible storage). |

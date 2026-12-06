@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -21,6 +22,12 @@ import (
 var directSearch *nntpDirectSearch.DirectSearch
 var startDate int64
 var endDate int64
+
+// cache backend state, initialized once per directsearch run after the
+// effective server settings are known
+var cacheStore cacheBackend
+var cacheServerKey string
+var cacheTTLDuration time.Duration
 
 var FormatNumberWithApostrophe = func(n uint) string {
 	return nntpDirectSearch.FormatNumberWithApostrophe(n)
@@ -74,22 +81,7 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		conf.Directsearch.BoundariesScannerTolerance = 30
 	}
 	if conf.Directsearch.Cache {
-		if conf.Directsearch.CacheSize <= 0 {
-			conf.Directsearch.CacheSize = 500
-		}
-		if conf.Directsearch.CachePath == "" {
-			if cacheDir, err := os.UserCacheDir(); err == nil {
-				conf.Directsearch.CachePath = filepath.Join(cacheDir, "nzb-monkey-go")
-			} else {
-				Log.Warn("Failed to determine user cache dir for directsearch cache - cache disabled")
-				conf.Directsearch.Cache = false
-			}
-		}
-		if rest, ok := strings.CutPrefix(conf.Directsearch.CachePath, "~/"); ok {
-			if home, err := os.UserHomeDir(); err == nil {
-				conf.Directsearch.CachePath = filepath.Join(home, rest)
-			}
-		}
+		initCacheBackend()
 	}
 
 	// set start and end date for search
@@ -183,6 +175,101 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 	return nil
 }
 
+// initCacheBackend validates the cache configuration, initializes the cache
+// backend and computes the server namespace key. Caching is always optional:
+// any unrecoverable problem disables the cache with a warning instead of
+// failing the search. Invalid or incomplete S3 configuration falls back to
+// the local backend when its path is usable.
+func initCacheBackend() {
+	cacheStore = nil
+
+	// TTL: hours since publication, 0 disables expiry; negative or
+	// overflowing values are rejected by disabling expiry
+	cacheTTLDuration = 0
+	ttlHours := conf.Directsearch.CacheTTL
+	switch {
+	case ttlHours < 0:
+		Log.Warn("Invalid negative cache_ttl - cache expiry disabled")
+	case int64(ttlHours) > math.MaxInt64/int64(time.Hour):
+		Log.Warn("cache_ttl overflows the duration range - cache expiry disabled")
+	case ttlHours > 0:
+		cacheTTLDuration = time.Duration(ttlHours) * time.Hour
+	}
+
+	backendName := strings.ToLower(strings.TrimSpace(conf.Directsearch.CacheBackend))
+	if backendName == "" {
+		backendName = "local"
+	}
+
+	useLocal := backendName == "local"
+	switch backendName {
+	case "s3":
+		cfg, err := validateS3Config(s3Config{
+			endpoint:  conf.Directsearch.CacheS3Endpoint,
+			region:    conf.Directsearch.CacheS3Region,
+			bucket:    conf.Directsearch.CacheS3Bucket,
+			prefix:    conf.Directsearch.CacheS3Prefix,
+			accessKey: conf.Directsearch.CacheS3AccessKey,
+			secretKey: conf.Directsearch.CacheS3SecretKey,
+			pathStyle: conf.Directsearch.CacheS3PathStyle,
+		})
+		if err != nil {
+			Log.Warn("Invalid S3 cache configuration: %v - falling back to the local cache backend", err)
+			useLocal = true
+			break
+		}
+		backend, err := newS3CacheBackend(cfg)
+		if err != nil {
+			Log.Warn("Failed to initialize the S3 cache backend: %v - falling back to the local cache backend", err)
+			useLocal = true
+			break
+		}
+		cacheStore = backend
+	case "local":
+	default:
+		Log.Warn("Unknown cache_backend %q - falling back to the local cache backend", conf.Directsearch.CacheBackend)
+		useLocal = true
+	}
+
+	if useLocal {
+		if conf.Directsearch.CacheSize <= 0 {
+			conf.Directsearch.CacheSize = 500
+		}
+		if conf.Directsearch.CachePath == "" {
+			if cacheDir, err := os.UserCacheDir(); err == nil {
+				conf.Directsearch.CachePath = filepath.Join(cacheDir, "nzb-monkey-go")
+			}
+		}
+		if rest, ok := strings.CutPrefix(conf.Directsearch.CachePath, "~/"); ok {
+			if home, err := os.UserHomeDir(); err == nil {
+				conf.Directsearch.CachePath = filepath.Join(home, rest)
+			}
+		}
+		if conf.Directsearch.CachePath == "" {
+			Log.Warn("Failed to determine a cache path for the local cache backend - cache disabled")
+			conf.Directsearch.Cache = false
+			return
+		}
+		backend, err := newLocalCacheBackend(conf.Directsearch.CachePath)
+		if err != nil {
+			Log.Warn("Failed to initialize the local cache backend: %v - cache disabled", err)
+			conf.Directsearch.Cache = false
+			return
+		}
+		cleanLegacyCache(conf.Directsearch.CachePath)
+		cacheStore = backend
+	}
+
+	if cacheStore == nil {
+		conf.Directsearch.Cache = false
+		return
+	}
+	// the namespace key uses only host and port - never credentials - so a
+	// provider resetting its article numbers requires clearing its namespace
+	cacheServerKey = namespaceKey(fmt.Sprintf("%s:%d", strings.ToLower(conf.Directsearch.Host), conf.Directsearch.Port))
+	Log.Info("Using %s", cacheStore.description())
+}
+
 func searchInGroup(group string) ([]*nzbparser.Nzb, error) {
 
 	// switch to group
@@ -217,7 +304,7 @@ func searchInGroup(group string) ([]*nzbparser.Nzb, error) {
 	peakMessagesPerSecond := stats.peakMessagesPerSecond
 	peakBytesPerSecond := stats.peakBytesPerSecond
 	if conf.Directsearch.Cache {
-		Log.Info("Cache: %s of %s messages served from local cache", FormatNumberWithApostrophe(uint(stats.cachedRead)), FormatNumberWithApostrophe(uint(stats.linesRead)))
+		Log.Info("Cache: %s of %s messages served from cache", FormatNumberWithApostrophe(uint(stats.cachedRead)), FormatNumberWithApostrophe(uint(stats.linesRead)))
 	}
 	formattedDuration := fmt.Sprintf("%02dm %02ds %03dms", int(duration/time.Minute), int((duration%time.Minute)/time.Second), int((duration%time.Second)/time.Millisecond))
 	// get lines read
@@ -319,23 +406,21 @@ func scanForHeader(group string, boundaries nntpDirectSearch.BoundariesScannerRe
 	var nzbFiles []*nzbparser.Nzb
 	var scanErr error
 	var scan func()
-	if conf.Directsearch.Cache {
+	if conf.Directsearch.Cache && cacheStore != nil {
 		scanCtx, scanCancel := context.WithCancel(context.Background())
 		defer scanCancel()
 		cs := newCachedScan(
 			scanCtx,
 			pool,
 			group,
-			cacheGroupDir(conf.Directsearch.CachePath, group),
+			cacheStore,
+			cacheServerKey,
+			namespaceKey(group),
+			cacheTTLDuration,
 			args.Header,
-			uint(conf.Directsearch.Step),
 			uint(conf.Directsearch.Connections),
 			uint(conf.Directsearch.OverviewRetries),
 			uint(conf.Directsearch.OverviewTimeout),
-			// cap merged files at a quarter of the cache limit so eviction
-			// can drop the oldest parts of an oversized scan instead of
-			// deleting one merged file covering everything
-			int64(conf.Directsearch.CacheSize)*1024*1024/4,
 			iterationFunc,
 		)
 		getLinesRead = cs.messagesRead.Load
@@ -374,8 +459,14 @@ func scanForHeader(group string, boundaries nntpDirectSearch.BoundariesScannerRe
 	if scanErr != nil {
 		return nzbFiles, stats, scanErr
 	}
-	if conf.Directsearch.Cache {
-		evictCache(conf.Directsearch.CachePath, int64(conf.Directsearch.CacheSize)*1024*1024)
+	if conf.Directsearch.Cache && cacheStore != nil {
+		// cache_size is a local-disk limit only - S3 storage is bounded by
+		// cache_ttl alone
+		var maxBytes int64
+		if _, isLocal := cacheStore.(*localCacheBackend); isLocal {
+			maxBytes = int64(conf.Directsearch.CacheSize) * 1024 * 1024
+		}
+		maintainCache(context.Background(), cacheStore, cacheTTLDuration, maxBytes)
 	}
 
 	return nzbFiles, stats, nil

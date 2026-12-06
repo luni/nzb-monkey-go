@@ -8,7 +8,6 @@ import (
 	"html"
 	"io"
 	"os"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,131 +22,21 @@ import (
 	"github.com/Tensai75/subjectparser"
 )
 
-// overviewInterval describes one cached message range stored in a single
-// gzip file containing the raw overview lines returned by the server.
-type overviewInterval struct {
-	first   uint
-	last    uint
-	file    string
-	size    int64
-	modTime time.Time
-}
+// defaultAcquireTimeout bounds how long a fetch worker waits for a pooled
+// connection. Legitimate waits are on the order of a block transfer; when
+// the server stops answering, connections may never come back (or new ones
+// never get established), so the wait is capped to keep the scan from
+// hanging forever.
+const defaultAcquireTimeout = 2 * time.Minute
 
-// cacheGroupDir returns the cache directory for a group. Group names from
-// nzblnks/config should already be filesystem-safe, but anything outside
-// [a-zA-Z0-9._-] is replaced to be on the safe side.
-func cacheGroupDir(root string, group string) string {
-	var b strings.Builder
-	for _, r := range group {
-		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
-			b.WriteRune(r)
-		} else {
-			b.WriteRune('_')
-		}
-	}
-	return filepath.Join(root, b.String())
-}
+// stallTimeout bounds how long the scan may go without any activity before
+// it is canceled as a safety net against uninterruptible network stalls.
+const stallTimeout = 5 * time.Minute
 
-// cacheFileName builds the canonical file name for a cached message range.
-func cacheFileName(first uint, last uint) string {
-	return fmt.Sprintf("%020d-%020d.ov.gz", first, last)
-}
-
-// listCacheIntervals scans a group cache directory and returns all cached
-// intervals sorted by first message number.
-func listCacheIntervals(dir string) []overviewInterval {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return nil
-	}
-	var intervals []overviewInterval
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".ov.gz") {
-			continue
-		}
-		base := strings.TrimSuffix(entry.Name(), ".ov.gz")
-		firstStr, lastStr, found := strings.Cut(base, "-")
-		if !found {
-			continue
-		}
-		first, err1 := strconv.ParseUint(firstStr, 10, 64)
-		last, err2 := strconv.ParseUint(lastStr, 10, 64)
-		if err1 != nil || err2 != nil || first == 0 || last < first {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil {
-			continue
-		}
-		intervals = append(intervals, overviewInterval{
-			first:   uint(first),
-			last:    uint(last),
-			file:    filepath.Join(dir, entry.Name()),
-			size:    info.Size(),
-			modTime: info.ModTime(),
-		})
-	}
-	sort.Slice(intervals, func(i, j int) bool { return intervals[i].first < intervals[j].first })
-	return intervals
-}
-
-// messageRange is an inclusive message range [first, last].
-type messageRange struct {
-	first uint
-	last  uint
-}
-
-// uncoveredRanges returns the parts of [first, last] not covered by the given
-// sorted cache intervals.
-func uncoveredRanges(first uint, last uint, intervals []overviewInterval) []messageRange {
-	var gaps []messageRange
-	next := first
-	for _, iv := range intervals {
-		if iv.last < next {
-			continue
-		}
-		if iv.first > last {
-			break
-		}
-		if iv.first > next {
-			gaps = append(gaps, messageRange{next, min(iv.first-1, last)})
-		}
-		if iv.last >= next {
-			next = iv.last + 1
-		}
-		if next > last {
-			break
-		}
-	}
-	if next <= last {
-		gaps = append(gaps, messageRange{next, last})
-	}
-	return gaps
-}
-
-// effectiveReadRanges computes, for each cached file overlapping [first, last],
-// the sub-range that still has to be replayed so that overlapping files do not
-// contribute the same message twice (earlier files in sort order win).
-func effectiveReadRanges(first uint, last uint, intervals []overviewInterval) map[string]messageRange {
-	effective := make(map[string]messageRange)
-	covered := uint(0)
-	for _, iv := range intervals {
-		overlapFirst := max(iv.first, first)
-		overlapLast := min(iv.last, last)
-		if overlapFirst > overlapLast {
-			continue
-		}
-		if covered > 0 && overlapFirst <= covered {
-			overlapFirst = covered + 1
-		}
-		if overlapFirst > overlapLast {
-			continue
-		}
-		effective[iv.file] = messageRange{overlapFirst, overlapLast}
-		covered = max(covered, overlapLast)
-	}
-	return effective
-}
+// stagingMaxAge is the age after which abandoned temp files in the cache
+// staging directory are removed. Anything newer may belong to an in-progress
+// scan of another process and is never touched.
+const stagingMaxAge = 24 * time.Hour
 
 // articleNumber extracts the leading message number of a raw overview line.
 // Returns 0 when the line does not start with a number.
@@ -163,152 +52,24 @@ func articleNumber(line string) uint {
 	return uint(num)
 }
 
-// overviewCacheWriter buffers a fetched chunk to disk so it becomes visible in
-// the cache only after it was transferred completely (temp file + rename).
-type overviewCacheWriter struct {
-	tmpPath string
-	final   string
-	file    *os.File
-	gz      *gzip.Writer
-	ok      bool
-}
-
-func newOverviewCacheWriter(dir string, first uint, last uint) (*overviewCacheWriter, error) {
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return nil, err
-	}
-	tmp, err := os.CreateTemp(dir, ".fetch-*.tmp")
-	if err != nil {
-		return nil, err
-	}
-	return &overviewCacheWriter{
-		tmpPath: tmp.Name(),
-		final:   filepath.Join(dir, cacheFileName(first, last)),
-		file:    tmp,
-		gz:      gzip.NewWriter(tmp),
-	}, nil
-}
-
-func (w *overviewCacheWriter) WriteLine(line string) error {
-	_, err := w.gz.Write([]byte(line + "\n"))
-	return err
-}
-
-// finish flushes, closes and publishes the cache file atomically.
-func (w *overviewCacheWriter) finish() error {
-	if err := w.gz.Close(); err != nil {
-		w.abort()
-		return err
-	}
-	if err := w.file.Close(); err != nil {
-		w.abort()
-		return err
-	}
-	if err := os.Rename(w.tmpPath, w.final); err != nil {
-		// a concurrent scan may have produced the same file - keep whichever exists
-		if _, statErr := os.Stat(w.final); statErr == nil {
-			os.Remove(w.tmpPath)
-			w.ok = true
-			return nil
-		}
-		w.abort()
-		return err
-	}
-	w.ok = true
-	return nil
-}
-
-// abort removes the partially written chunk.
-func (w *overviewCacheWriter) abort() {
-	w.gz.Close()
-	w.file.Close()
-	os.Remove(w.tmpPath)
-}
-
-// compactCacheDir consolidates runs of directly adjacent cache files into a
-// single file each. Gzip members can simply be concatenated, so merging is a
-// cheap copy - no recompression. Only strictly adjacent ranges
-// (prev.last+1 == next.first) are merged; overlapping files are left alone
-// because the effective read range logic handles them. maxMergedSize bounds
-// the size of a merged file so that eviction can drop the oldest parts of a
-// scan instead of having to delete one oversized file covering everything.
-func compactCacheDir(dir string, maxMergedSize int64) {
-	intervals := listCacheIntervals(dir)
-	if len(intervals) < 2 {
-		return
-	}
-	// group strictly-adjacent runs; an overlapping file starts its own group
-	// and does not block adjacency between the surrounding files
-	var groups [][]overviewInterval
-	var groupSizes []int64
-	for _, iv := range intervals {
-		size := int64(0)
-		if fi, err := os.Stat(iv.file); err == nil {
-			size = fi.Size()
-		}
-		joined := -1
-		for i := range groups {
-			if iv.first == groups[i][len(groups[i])-1].last+1 && groupSizes[i]+size <= maxMergedSize {
-				joined = i
-				break
-			}
-		}
-		if joined >= 0 {
-			groups[joined] = append(groups[joined], iv)
-			groupSizes[joined] += size
-		} else {
-			groups = append(groups, []overviewInterval{iv})
-			groupSizes = append(groupSizes, size)
-		}
-	}
-	for _, group := range groups {
-		if len(group) < 2 {
-			continue
-		}
-		tmp, err := os.CreateTemp(dir, ".merge-*.tmp")
+// advisoryDate extracts the date of the last valid overview line as UTC
+// YYYYMMDD. It is advisory metadata only - article dates are not ordered, so
+// this is neither the newest date nor any kind of expiry clock. Lines are
+// probed in reverse because the last line is normally valid, making this a
+// single parse in the common case.
+func advisoryDate(lines []string) string {
+	for i := len(lines) - 1; i >= 0; i-- {
+		overview, err := nntp.ParseOverviewLine(lines[i])
 		if err != nil {
-			return
-		}
-		failed := false
-		for _, iv := range group {
-			in, err := os.Open(iv.file)
-			if err != nil {
-				failed = true
-				break
-			}
-			_, copyErr := io.Copy(tmp, in)
-			in.Close()
-			if copyErr != nil {
-				failed = true
-				break
-			}
-		}
-		if failed || tmp.Close() != nil {
-			tmp.Close()
-			os.Remove(tmp.Name())
 			continue
 		}
-		final := filepath.Join(dir, cacheFileName(group[0].first, group[len(group)-1].last))
-		if err := os.Rename(tmp.Name(), final); err != nil {
-			os.Remove(tmp.Name())
+		if overview.Date.IsZero() {
 			continue
 		}
-		for _, iv := range group {
-			os.Remove(iv.file)
-		}
+		return overview.Date.UTC().Format("20060102")
 	}
+	return "00000000"
 }
-
-// defaultAcquireTimeout bounds how long a fetch worker waits for a pooled
-// connection. Legitimate waits are on the order of a chunk transfer; when
-// the server stops answering, connections may never come back (or new ones
-// never get established), so the wait is capped to keep the scan from
-// hanging forever.
-const defaultAcquireTimeout = 2 * time.Minute
-
-// stallTimeout bounds how long the scan may go without any progress before
-// it is canceled as a safety net against uninterruptible network stalls.
-const stallTimeout = 5 * time.Minute
 
 // cachedScan holds the state of one cached message scan.
 type cachedScan struct {
@@ -316,15 +77,20 @@ type cachedScan struct {
 	ctxCancel      context.CancelFunc
 	pool           nntpPool.ConnectionPool
 	group          string
-	cacheDir       string
+	backend        cacheBackend
+	serverKey      string
+	groupKey       string
+	ttl            time.Duration
 	header         string
 	headerLower    string
-	step           uint
 	connections    uint
 	retries        uint
 	timeout        time.Duration
 	acquireTimeout time.Duration
-	maxMergedSize  int64
+
+	// scan window, set at the start of run
+	scanFirst uint64
+	scanLast  uint64
 
 	linesChan       chan string
 	results         map[string]map[string]nzbparser.NzbFile
@@ -335,10 +101,14 @@ type cachedScan struct {
 	messagesRead atomic.Uint64
 	bytesRead    atomic.Uint64
 	cachedRead   atomic.Uint64
-	iteration    func()
+	// activity ticks on any transfer/replay/dispatch progress and drives
+	// the stall watchdog - unlike messagesRead it also advances for
+	// out-of-window lines of rounded-out block fetches
+	activity  atomic.Uint64
+	iteration func()
 }
 
-func newCachedScan(ctx context.Context, pool nntpPool.ConnectionPool, group string, cacheDir string, header string, step uint, connections uint, retries uint, timeoutSeconds uint, maxMergedSize int64, iterationFunc func()) *cachedScan {
+func newCachedScan(ctx context.Context, pool nntpPool.ConnectionPool, group string, backend cacheBackend, serverKey string, groupKey string, ttl time.Duration, header string, connections uint, retries uint, timeoutSeconds uint, iterationFunc func()) *cachedScan {
 	scanCtx, cancel := context.WithCancel(ctx)
 	if iterationFunc == nil {
 		iterationFunc = func() {}
@@ -348,15 +118,16 @@ func newCachedScan(ctx context.Context, pool nntpPool.ConnectionPool, group stri
 		ctxCancel:      cancel,
 		pool:           pool,
 		group:          group,
-		cacheDir:       cacheDir,
+		backend:        backend,
+		serverKey:      serverKey,
+		groupKey:       groupKey,
+		ttl:            ttl,
 		header:         header,
 		headerLower:    strings.ToLower(header),
-		step:           step,
 		connections:    connections,
 		retries:        retries,
 		timeout:        time.Duration(timeoutSeconds) * time.Second,
 		acquireTimeout: defaultAcquireTimeout,
-		maxMergedSize:  maxMergedSize,
 		linesChan:      make(chan string, 10000),
 		results:        make(map[string]map[string]nzbparser.NzbFile),
 		iteration:      iterationFunc,
@@ -376,6 +147,7 @@ func (ms *cachedScan) reportError(err error) {
 // countMessage advances the processed-message counters and progress callback.
 func (ms *cachedScan) countMessage() {
 	ms.messagesRead.Add(1)
+	ms.activity.Add(1)
 	ms.iteration()
 }
 
@@ -454,49 +226,246 @@ func (ms *cachedScan) dispatchLine(line string) {
 	}
 }
 
-// replayFile streams a cached overview file and feeds the lines of the given
-// effective range into the scanner pipeline.
-func (ms *cachedScan) replayFile(path string, eff messageRange) error {
-	file, err := os.Open(path)
-	if err != nil {
-		return err
+// dispatchStaged commits a fully validated block of lines to the scanner
+// pipeline. Lines outside the scan window are dropped here - they were only
+// transferred to fill the cache block and never count toward progress or
+// results. Unparseable lines (article number 0) pass through like in the
+// original scanner.
+func (ms *cachedScan) dispatchStaged(lines []string, fromCache bool) {
+	for _, line := range lines {
+		if ms.ctx.Err() != nil {
+			return
+		}
+		if num := articleNumber(line); num != 0 && (uint64(num) < ms.scanFirst || uint64(num) > ms.scanLast) {
+			continue
+		}
+		if fromCache {
+			ms.cachedRead.Add(1)
+		}
+		ms.dispatchLine(line)
 	}
-	defer file.Close()
-	gz, err := gzip.NewReader(file)
+}
+
+// scanGzLines reads a complete gzip stream into memory. Any corruption,
+// truncation or trailing garbage surfaces as an error so callers can treat
+// the object as a cache miss instead of committing partial results. The
+// memory footprint is bounded by the fixed block size.
+func (ms *cachedScan) scanGzLines(r io.Reader) ([]string, error) {
+	gz, err := gzip.NewReader(r)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer gz.Close()
 	scanner := bufio.NewScanner(gz)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	var lines []string
 	for scanner.Scan() {
-		line := scanner.Text()
-		num := articleNumber(line)
-		if num != 0 && (num < eff.first || num > eff.last) {
-			continue
-		}
-		ms.cachedRead.Add(1)
-		ms.dispatchLine(line)
-		if ms.ctx.Err() != nil {
-			return nil
-		}
+		lines = append(lines, scanner.Text())
+		ms.activity.Add(1)
 	}
-	return scanner.Err()
+	if err := scanner.Err(); err != nil {
+		return nil, err
+	}
+	return lines, nil
 }
 
-// fetchChunk downloads one message range from the server, writes it into the
-// cache and feeds the lines into the scanner pipeline.
-func (ms *cachedScan) fetchChunk(first uint, last uint) {
+// replayObject stages one cache object and, only after the whole gzip stream
+// validated, commits its in-window lines to the pipeline.
+func (ms *cachedScan) replayObject(obj cacheObject) error {
+	rc, err := ms.backend.open(ms.ctx, obj)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	lines, err := ms.scanGzLines(rc)
+	if err != nil {
+		// the object content failed validation - since objects are immutable
+		// it can never become valid again, so drop it best effort. Open
+		// errors above do not delete: they may be transient backend trouble.
+		if derr := ms.backend.delete(ms.ctx, obj); derr != nil {
+			Log.Debug("Failed to delete corrupt cache object '%s': %v", obj.key, derr)
+		}
+		return err
+	}
+	ms.dispatchStaged(lines, true)
+	return nil
+}
+
+// publishBlock writes the validated lines of a completed block to a gzipped
+// staging file and hands it to the backend for atomic publication. Failure
+// here never fails the scan - the caller only warns - because the results
+// were already committed from the staged in-memory copy.
+func (ms *cachedScan) publishBlock(block uint64, dateStr string, lines []string) error {
+	if err := os.MkdirAll(ms.backend.stagingDir(), 0755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(ms.backend.stagingDir(), ".fetch-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	gz := gzip.NewWriter(tmp)
+	writeErr := func() error {
+		for _, line := range lines {
+			if _, err := gz.Write([]byte(line + "\n")); err != nil {
+				return err
+			}
+		}
+		if err := gz.Close(); err != nil {
+			return err
+		}
+		return tmp.Close()
+	}()
+	if writeErr != nil {
+		gz.Close()
+		tmp.Close()
+		os.Remove(tmpPath)
+		return writeErr
+	}
+	_, err = ms.backend.publish(ms.ctx, ms.serverKey, ms.groupKey, block, dateStr, tmpPath)
+	return err
+}
+
+// fetchBlock downloads one block with retries.
+func (ms *cachedScan) fetchBlock(block uint64) {
 	var lastErr error
 	for attempt := uint(0); attempt <= ms.retries; attempt++ {
-		if err := ms.fetchChunkOnce(first, last); err != nil {
+		if ms.ctx.Err() != nil {
+			return
+		}
+		if err := ms.fetchBlockOnce(block); err != nil {
 			lastErr = err
-			Log.Debug("Overview fetch for range %d-%d failed (attempt %d/%d): %v", first, last, attempt+1, ms.retries+1, err)
+			Log.Debug("Overview fetch for block %d failed (attempt %d/%d): %v", block, attempt+1, ms.retries+1, err)
 			continue
 		}
 		return
 	}
+	first, last, _ := blockRange(block)
 	ms.reportError(fmt.Errorf("failed to retrieve message overview for range %d-%d after %d attempts: %v", first, last, ms.retries+1, lastErr))
+}
+
+// fetchBlockOnce fetches one block in a single OVER request. When the block
+// is fully inside the group's current low/high bounds it is cacheable and
+// transferred completely - including articles outside the scan window - then
+// published. Otherwise only its intersection with the scan window is
+// transferred and nothing is published: the block contains the high-water
+// mark or the low edge and later articles could still appear in it. Lines
+// are staged in memory and committed only after the NNTP response completed
+// with a valid terminator, so a failed attempt never leaves partial results.
+func (ms *cachedScan) fetchBlockOnce(block uint64) error {
+	first, last, err := blockRange(block)
+	if err != nil {
+		return err
+	}
+	conn, err := ms.getConn()
+	if err != nil {
+		return err
+	}
+	// select the group on every acquired connection - pooled connections
+	// keep no group state between users
+	var low, high int
+	if err := ms.callWithTimeout(conn, 3*ms.timeout, func() error {
+		var err error
+		_, low, high, err = conn.Group(ms.group)
+		return err
+	}); err != nil {
+		return err
+	}
+
+	cacheable := low >= 1 && high >= 1 && first >= uint64(low) && last <= uint64(high)
+	fetchFirst, fetchLast := first, last
+	if !cacheable {
+		fetchFirst = max(first, ms.scanFirst)
+		fetchLast = min(last, ms.scanLast)
+		if fetchFirst > fetchLast {
+			// no intersection with the scan window - cannot happen
+			// for scheduled blocks, but never fetch garbage
+			ms.pool.Put(conn)
+			return nil
+		}
+	}
+
+	var reader *bufio.Reader
+	if err := ms.callWithTimeout(conn, 3*ms.timeout, func() error {
+		var err error
+		reader, err = conn.OverviewReader(int(fetchFirst), int(fetchLast))
+		return err
+	}); err != nil {
+		return err
+	}
+	largeReader := bufio.NewReaderSize(reader, 128*1024)
+
+	resultChan := make(chan readResult, 1)
+	done := make(chan struct{})
+	go func(r *bufio.Reader, out chan<- readResult, stop <-chan struct{}) {
+		defer close(out)
+		for {
+			line, err := r.ReadString('\n')
+			ms.bytesRead.Add(uint64(len(line)))
+			ms.activity.Add(1)
+			trimmedLine := strings.TrimSpace(line)
+			select {
+			case <-stop:
+				return
+			case out <- readResult{line: trimmedLine, err: err}:
+			}
+			// terminate on NNTP terminator/empty line so the connection can be reused
+			if err != nil || trimmedLine == "." || trimmedLine == "" {
+				return
+			}
+		}
+	}(largeReader, resultChan, done)
+	defer close(done)
+
+	timer := time.NewTimer(ms.timeout)
+	stopTimer := func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}
+	defer stopTimer()
+
+	var lines []string
+transfer:
+	for {
+		timer.Reset(ms.timeout)
+		select {
+		case <-ms.ctx.Done():
+			go ms.releaseChunkConn(conn, resultChan)
+			return ms.ctx.Err()
+		case result, ok := <-resultChan:
+			stopTimer()
+			if !ok || result.err != nil {
+				conn.Close()
+				ms.pool.Put(conn)
+				if !ok {
+					return fmt.Errorf("connection closed while reading overview")
+				}
+				return result.err
+			}
+			if result.line == "." || result.line == "" {
+				// completed response with valid terminator
+				ms.pool.Put(conn)
+				break transfer
+			}
+			lines = append(lines, result.line)
+		case <-timer.C:
+			go ms.releaseChunkConn(conn, resultChan)
+			return fmt.Errorf("overview reader timeout for range %d-%d", fetchFirst, fetchLast)
+		}
+	}
+
+	// commit staged lines first - publication is best effort afterwards
+	ms.dispatchStaged(lines, false)
+	if cacheable {
+		if err := ms.publishBlock(block, advisoryDate(lines), lines); err != nil {
+			Log.Warn("Failed to publish cache block %d: %v", block, err)
+		}
+	}
+	return nil
 }
 
 // getConn retrieves a pooled connection with a bounded wait. The pool
@@ -591,114 +560,13 @@ func (ms *cachedScan) releaseChunkConn(conn *nntpPool.NNTPConn, resultChan <-cha
 	ms.pool.Put(conn)
 }
 
-func (ms *cachedScan) fetchChunkOnce(first uint, last uint) error {
-	conn, err := ms.getConn()
-	if err != nil {
-		return err
-	}
-	// select the group on every acquired connection - pooled connections
-	// keep no group state between users
-	if err := ms.callWithTimeout(conn, 3*ms.timeout, func() error {
-		_, _, _, err := conn.Group(ms.group)
-		return err
-	}); err != nil {
-		return err
-	}
-	var reader *bufio.Reader
-	if err := ms.callWithTimeout(conn, 3*ms.timeout, func() error {
-		var err error
-		reader, err = conn.OverviewReader(int(first), int(last))
-		return err
-	}); err != nil {
-		return err
-	}
-	largeReader := bufio.NewReaderSize(reader, 128*1024)
-
-	writer, err := newOverviewCacheWriter(ms.cacheDir, first, last)
-	if err != nil {
-		// the overview transfer may already be in flight - the conn is
-		// dirty and must not go back into the pool
-		conn.Close()
-		ms.pool.Put(conn)
-		return err
-	}
-
-	resultChan := make(chan readResult, 1)
-	done := make(chan struct{})
-	go func(r *bufio.Reader, out chan<- readResult, stop <-chan struct{}) {
-		defer close(out)
-		for {
-			line, err := r.ReadString('\n')
-			ms.bytesRead.Add(uint64(len(line)))
-			trimmedLine := strings.TrimSpace(line)
-			select {
-			case <-stop:
-				return
-			case out <- readResult{line: trimmedLine, err: err}:
-			}
-			// terminate on NNTP terminator/empty line so the connection can be reused
-			if err != nil || trimmedLine == "." || trimmedLine == "" {
-				return
-			}
-		}
-	}(largeReader, resultChan, done)
-	defer close(done)
-
-	timer := time.NewTimer(ms.timeout)
-	stopTimer := func() {
-		if !timer.Stop() {
-			select {
-			case <-timer.C:
-			default:
-			}
-		}
-	}
-	defer stopTimer()
-
-	for {
-		timer.Reset(ms.timeout)
-		select {
-		case <-ms.ctx.Done():
-			writer.abort()
-			go ms.releaseChunkConn(conn, resultChan)
-			return ms.ctx.Err()
-		case result, ok := <-resultChan:
-			stopTimer()
-			if !ok || result.err != nil {
-				writer.abort()
-				conn.Close()
-				ms.pool.Put(conn)
-				if !ok {
-					return fmt.Errorf("connection closed while reading overview")
-				}
-				return result.err
-			}
-			if result.line == "." || result.line == "" {
-				if err := writer.finish(); err != nil {
-					conn.Close()
-					ms.pool.Put(conn)
-					return err
-				}
-				ms.pool.Put(conn)
-				return nil
-			}
-			if err := writer.WriteLine(result.line); err != nil {
-				writer.abort()
-				go ms.releaseChunkConn(conn, resultChan)
-				return err
-			}
-			ms.dispatchLine(result.line)
-		case <-timer.C:
-			writer.abort()
-			go ms.releaseChunkConn(conn, resultChan)
-			return fmt.Errorf("overview reader timeout for range %d - %d", first, last)
-		}
-	}
-}
-
-// run executes the scan over [firstMessage, lastMessage], serving covered
-// parts from the cache and fetching the gaps from the server.
+// run executes the scan over [firstMessage, lastMessage], replaying at most
+// one validated object per covered block and fetching the rest from the
+// server.
 func (ms *cachedScan) run(firstMessage uint, lastMessage uint) ([]*nzbparser.Nzb, error) {
+
+	ms.scanFirst = uint64(firstMessage)
+	ms.scanLast = uint64(lastMessage)
 
 	// start line scanners
 	var lineWG sync.WaitGroup
@@ -708,9 +576,11 @@ func (ms *cachedScan) run(firstMessage uint, lastMessage uint) ([]*nzbparser.Nzb
 		})
 	}
 
-	// stall watchdog - cancel the scan if the processed-message counter does
-	// not advance for stallTimeout. Guards against stalls that cannot be
-	// interrupted directly, e.g. a worker stuck inside the connection pool.
+	// stall watchdog - cancel the scan if no transfer/replay/dispatch
+	// activity happens for stallTimeout. Guards against stalls that cannot
+	// be interrupted directly, e.g. a worker stuck inside the connection
+	// pool. Activity includes out-of-window lines of rounded-out block
+	// fetches, so a large boundary transfer cannot be mistaken for a stall.
 	watchdogStop := make(chan struct{})
 	var watchdogOnce sync.Once
 	stopWatchdog := func() { watchdogOnce.Do(func() { close(watchdogStop) }) }
@@ -726,7 +596,7 @@ func (ms *cachedScan) run(firstMessage uint, lastMessage uint) ([]*nzbparser.Nzb
 			case <-ms.ctx.Done():
 				return
 			case <-timer.C:
-				current := ms.messagesRead.Load()
+				current := ms.activity.Load()
 				if current == last {
 					ms.reportError(fmt.Errorf("scan made no progress for %v - aborting as stalled", stallTimeout))
 					return
@@ -737,55 +607,74 @@ func (ms *cachedScan) run(firstMessage uint, lastMessage uint) ([]*nzbparser.Nzb
 		}
 	}()
 
-	// split the range into cached parts and gaps to fetch
-	intervals := listCacheIntervals(ms.cacheDir)
-	effective := effectiveReadRanges(firstMessage, lastMessage, intervals)
-	gaps := uncoveredRanges(firstMessage, lastMessage, intervals)
+	// list the cache - on failure treat it as empty and scan uncached
+	now := time.Now()
+	var selected map[uint64]cacheObject
+	objects, err := ms.backend.listGroup(ms.ctx, ms.serverKey, ms.groupKey)
+	if err != nil {
+		Log.Warn("Failed to list cache objects: %v - scanning without cache", err)
+		selected = make(map[uint64]cacheObject)
+	} else {
+		selected = selectObjects(objects, ms.ttl, now)
+	}
 
-	// replay cached files
-	for _, iv := range intervals {
-		if ms.ctx.Err() != nil {
-			break
-		}
-		eff, ok := effective[iv.file]
+	firstBlock := blockOf(ms.scanFirst)
+	lastBlock := blockOf(ms.scanLast)
+	workerCount := 2 * max(uint64(ms.connections), 1)
+
+	// phase 1 - replay cached blocks in parallel; failures are collected
+	// for re-fetching, never partially committed
+	var replayWG sync.WaitGroup
+	limiter := make(chan struct{}, workerCount)
+	var missMutex sync.Mutex
+	refetch := make(map[uint64]bool)
+replay:
+	for block := firstBlock; block <= lastBlock; block++ {
+		obj, ok := selected[block]
 		if !ok {
 			continue
 		}
-		if err := ms.replayFile(iv.file, eff); err != nil {
-			Log.Warn("Failed to read cache file '%s': %v - the range will be re-fetched", iv.file, err)
-			gaps = append(gaps, eff)
+		select {
+		case <-ms.ctx.Done():
+			break replay
+		case limiter <- struct{}{}:
+			replayWG.Go(func() {
+				defer func() { <-limiter }()
+				if err := ms.replayObject(obj); err != nil {
+					if ms.ctx.Err() != nil {
+						return
+					}
+					Log.Warn("Failed to read cache object '%s': %v - the block will be re-fetched", obj.key, err)
+					missMutex.Lock()
+					refetch[block] = true
+					missMutex.Unlock()
+				}
+			})
 		}
 	}
+	replayWG.Wait()
 
-	// fetch the remaining gaps in step-sized chunks
+	// phase 2 - fetch missing blocks in parallel
 	var fetchWG sync.WaitGroup
-	limiter := make(chan struct{}, 2*max(uint64(ms.connections), 1))
-schedule:
-	for _, gap := range gaps {
-		for first := gap.first; first <= gap.last; {
-			last := min(first+ms.step-1, gap.last)
-			select {
-			case <-ms.ctx.Done():
-				break schedule
-			case limiter <- struct{}{}:
-				f, l := first, last
-				fetchWG.Go(func() {
-					defer func() { <-limiter }()
-					ms.fetchChunk(f, l)
-				})
-			}
-			first = last + 1
+fetch:
+	for block := firstBlock; block <= lastBlock; block++ {
+		if _, cached := selected[block]; cached && !refetch[block] {
+			continue
+		}
+		select {
+		case <-ms.ctx.Done():
+			break fetch
+		case limiter <- struct{}{}:
+			fetchWG.Go(func() {
+				defer func() { <-limiter }()
+				ms.fetchBlock(block)
+			})
 		}
 	}
 	fetchWG.Wait()
 	close(ms.linesChan)
 	lineWG.Wait()
-
-	// scan phase done - cache compaction may legitimately take a while
 	stopWatchdog()
-
-	// consolidate adjacent cache files into continuous ranges
-	compactCacheDir(ms.cacheDir, ms.maxMergedSize)
 
 	if err := ms.lastError.Load(); err != nil {
 		return nil, err.(error)
@@ -812,37 +701,56 @@ schedule:
 	return nzbFiles, nil
 }
 
-// evictCache removes the oldest cache files until the total size is within the
-// configured limit.
-func evictCache(root string, maxBytes int64) {
-	type cacheFile struct {
-		path    string
-		size    int64
-		modTime time.Time
-	}
-	var files []cacheFile
-	var total int64
-	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
-		if err != nil || info.IsDir() || !strings.HasSuffix(info.Name(), ".ov.gz") {
-			return nil
-		}
-		files = append(files, cacheFile{path, info.Size(), info.ModTime()})
-		total += info.Size()
-		return nil
-	})
-	if total <= maxBytes {
+// maintainCache runs best-effort cache maintenance after a scan: delete
+// expired objects when a TTL is configured, evict oldest objects until the
+// total size is within maxBytes (0 disables size eviction, used for S3) and
+// remove abandoned staging files. Nothing here may fail the scan - errors
+// surface as warnings only. Maintenance enumerates all server/group
+// namespaces of the backend, not just the scanned group.
+func maintainCache(ctx context.Context, backend cacheBackend, ttl time.Duration, maxBytes int64) {
+	now := time.Now()
+	objects, err := backend.listAll(ctx)
+	if err != nil {
+		Log.Warn("Cache maintenance: failed to list objects: %v", err)
 		return
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].modTime.Before(files[j].modTime) })
-	for _, f := range files {
-		if total <= maxBytes {
-			return
-		}
-		if err := os.Remove(f.path); err != nil {
-			Log.Warn("Failed to evict cache file '%s': %v", f.path, err)
+	expiredCount := 0
+	var remaining []cacheObject
+	var total int64
+	for _, obj := range objects {
+		if ttl > 0 && expired(obj, ttl, now) {
+			if err := backend.delete(ctx, obj); err != nil {
+				Log.Warn("Cache maintenance: failed to delete expired object '%s': %v", obj.key, err)
+				remaining = append(remaining, obj)
+				total += obj.size
+				continue
+			}
+			expiredCount++
 			continue
 		}
-		Log.Debug("Evicted cache file '%s'", f.path)
-		total -= f.size
+		remaining = append(remaining, obj)
+		total += obj.size
 	}
+	if expiredCount > 0 {
+		Log.Debug("Cache maintenance: deleted %d expired object(s)", expiredCount)
+	}
+	if maxBytes > 0 && total > maxBytes {
+		sortObjectsByPublished(remaining)
+		evicted := 0
+		for _, obj := range remaining {
+			if total <= maxBytes {
+				break
+			}
+			if err := backend.delete(ctx, obj); err != nil {
+				Log.Warn("Cache maintenance: failed to evict object '%s': %v", obj.key, err)
+				continue
+			}
+			total -= obj.size
+			evicted++
+		}
+		if evicted > 0 {
+			Log.Debug("Cache maintenance: evicted %d object(s) to enforce the size limit", evicted)
+		}
+	}
+	cleanStaging(backend.stagingDir(), stagingMaxAge, now)
 }
