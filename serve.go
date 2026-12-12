@@ -21,9 +21,10 @@ import (
 var servePage []byte
 
 const (
-	serveMaxJobs     = 100
-	serveMaxLogBytes = 256 * 1024
-	serveSessionTTL  = 24 * time.Hour
+	serveMaxJobs      = 100
+	serveMaxLogBytes  = 256 * 1024
+	serveSessionTTL   = 24 * time.Hour
+	serveJobRetention = 10 * 24 * time.Hour
 )
 
 type serveJob struct {
@@ -66,6 +67,40 @@ func (s *jobStore) get(id int64) *serveJob {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.jobs[id]
+}
+
+// remove deletes a job from the store entirely.
+func (s *jobStore) remove(id int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.jobs, id)
+	for i, oid := range s.order {
+		if oid == id {
+			s.order = append(s.order[:i], s.order[i+1:]...)
+			break
+		}
+	}
+}
+
+// prune drops finished jobs that are older than serveJobRetention. Jobs
+// that are still queued or running are kept regardless of age.
+func (s *jobStore) prune() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cutoff := time.Now().Add(-serveJobRetention)
+	kept := s.order[:0]
+	for _, id := range s.order {
+		j := s.jobs[id]
+		if j == nil {
+			continue
+		}
+		if (j.Status == "queued" || j.Status == "running") || j.Created.After(cutoff) {
+			kept = append(kept, id)
+			continue
+		}
+		delete(s.jobs, id)
+	}
+	s.order = kept
 }
 
 func (s *jobStore) list() []*serveJob {
@@ -171,6 +206,7 @@ func serve() {
 	}
 
 	go serveWorker(state)
+	go servePruneLoop(state)
 
 	ln, err := net.Listen("tcp", conf.Serve.Listen)
 	if err != nil {
@@ -357,14 +393,27 @@ func (s *serveState) handleCancelJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.jobs.mu.Lock()
-	defer s.jobs.mu.Unlock()
-	if j.Status == "running" || j.Status == "queued" {
+	wasActive := j.Status == "running" || j.Status == "queued"
+	if wasActive {
 		if j.cancel != nil {
 			j.cancel()
 		}
 		j.Status = "canceled"
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"status": j.Status})
+	status := j.Status
+	s.jobs.mu.Unlock()
+	// deleting an already finished job removes it from the history
+	if !wasActive {
+		s.jobs.remove(id)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": status})
+}
+
+// servePruneLoop periodically removes old finished jobs from the history.
+func servePruneLoop(s *serveState) {
+	for range time.Tick(time.Hour) {
+		s.jobs.prune()
+	}
 }
 
 // serveWorker drains the job queue one job at a time.
@@ -403,6 +452,10 @@ func runServeJob(s *serveState, job *serveJob) {
 		var err error
 		release, err = newServeCoordinator().acquire(ctx)
 		if err != nil {
+			if ctx.Err() != nil {
+				s.finishJob(job, "canceled", "")
+				return
+			}
 			s.finishJob(job, "failed", fmt.Sprintf("failed to pause SABnzbd: %v", err))
 			return
 		}

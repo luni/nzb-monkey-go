@@ -171,12 +171,13 @@ function render(jobs) {
       <td class="muted">${fmtTime(j.finished)}</td>
       <td class="row">
         <button data-log="${j.id}">log</button>
-        ${(j.status === 'queued' || j.status === 'running') ? `<button data-cancel="${j.id}">cancel</button>` : ''}
+        ${(j.status === 'queued' || j.status === 'running') ? `<button data-cancel="${j.id}">cancel</button>` : `<button data-remove="${j.id}">remove</button>`}
       </td>
     </tr>`).join('');
   $('jobs').innerHTML = rows;
   document.querySelectorAll('[data-log]').forEach(b => b.onclick = () => toggleLog(+b.dataset.log));
   document.querySelectorAll('[data-cancel]').forEach(b => b.onclick = () => cancelJob(+b.dataset.cancel));
+  document.querySelectorAll('[data-remove]').forEach(b => b.onclick = () => removeJob(+b.dataset.remove));
   if (openLogId) refreshLog();
 }
 
@@ -199,6 +200,11 @@ async function refreshLog() {
 $('logClose').onclick = () => { openLogId = null; $('logCard').classList.add('hidden'); };
 
 async function cancelJob(id) {
+  try { await api('/jobs/' + id, { method: 'DELETE' }); poll(); } catch (e) { /* ignore */ }
+}
+
+async function removeJob(id) {
+  if (openLogId === id) { openLogId = null; $('logCard').classList.add('hidden'); }
   try { await api('/jobs/' + id, { method: 'DELETE' }); poll(); } catch (e) { /* ignore */ }
 }
 
