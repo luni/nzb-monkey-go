@@ -339,6 +339,59 @@ func TestServeJobFailure(t *testing.T) {
 	}
 }
 
+func TestJobStorePrune(t *testing.T) {
+	store := newJobStore()
+	old := store.add("nzblnk://?h=old")
+	fresh := store.add("nzblnk://?h=fresh")
+	running := store.add("nzblnk://?h=running")
+
+	store.mu.Lock()
+	old.Status = "done"
+	old.Created = time.Now().Add(-serveJobRetention - time.Hour)
+	fresh.Status = "failed"
+	fresh.Created = time.Now()
+	running.Status = "running"
+	running.Created = time.Now().Add(-serveJobRetention - time.Hour) // old but active
+	store.mu.Unlock()
+
+	store.prune()
+
+	if store.get(old.ID) != nil {
+		t.Fatal("old finished job not pruned")
+	}
+	if store.get(fresh.ID) == nil {
+		t.Fatal("recent finished job pruned")
+	}
+	if store.get(running.ID) == nil {
+		t.Fatal("running job pruned despite active status")
+	}
+	if len(store.order) != 2 {
+		t.Fatalf("unexpected order length after prune: %d", len(store.order))
+	}
+}
+
+func TestServeJobDeleteFinished(t *testing.T) {
+	s := testServeState(t, func(ctx context.Context, nzblnk string, log func([]byte)) error {
+		return nil
+	})
+	go serveWorker(s)
+
+	job := s.jobs.add("nzblnk://?h=abc123")
+	s.workQueue <- job
+	waitJobStatus(t, s, job.ID, "done")
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/jobs/"+fmt.Sprint(job.ID), nil)
+	req.SetPathValue("id", fmt.Sprint(job.ID))
+	rec := httptest.NewRecorder()
+	s.handleCancelJob(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("delete returned %d", rec.Code)
+	}
+	if s.jobs.get(job.ID) != nil {
+		t.Fatal("finished job not removed from store")
+	}
+}
+
 func TestServeJobCancel(t *testing.T) {
 	started := make(chan struct{})
 	s := testServeState(t, func(ctx context.Context, nzblnk string, log func([]byte)) error {
