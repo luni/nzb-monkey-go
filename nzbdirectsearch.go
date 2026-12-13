@@ -341,6 +341,20 @@ func searchInGroup(group string, server *UsenetServer) ([]*nzbparser.Nzb, error)
 		return nil, fmt.Errorf("failed to switch to group '%s': %v", group, err)
 	}
 
+	// serve a stored outcome of this exact search (server + group + header +
+	// date window) - makes repeated searches instant, skipping even the
+	// boundaries scan
+	if conf.Directsearch.Cache && cacheStore != nil {
+		if hit, lines, found := lookupSearchResult(cacheStore, cacheServerKey, group, args.Header); found {
+			if !hit {
+				Log.Info("Result cache: this exact search already ran - nothing found")
+				return nil, nil
+			}
+			Log.Info("Result cache: this exact search already ran - serving %d cached result(s)", len(lines))
+			return replayMatchedLines(group, args.Header, lines), nil
+		}
+	}
+
 	// scan for first and last message
 	Log.Info("Scanning for first and last message from %s to %s", time.Unix(startDate, 0).Format("02.01.2006 15:04:05 MST"), time.Unix(endDate, 0).Format("02.01.2006 15:04:05 MST"))
 	boundaries, err := scanForBoundaries()
@@ -485,12 +499,16 @@ func scanForHeader(group string, boundaries nntpDirectSearch.BoundariesScannerRe
 			uint(server.Connections),
 			uint(conf.Directsearch.OverviewRetries),
 			uint(conf.Directsearch.OverviewTimeout),
+			conf.Directsearch.Compression,
 			iterationFunc,
 		)
 		getLinesRead = cs.messagesRead.Load
 		getBytesRead = cs.bytesRead.Load
 		scan = func() {
 			nzbFiles, scanErr = cs.run(firstMessageID, lastMessageID)
+			if scanErr == nil {
+				cs.storeResult()
+			}
 			stats.cachedRead = cs.cachedRead.Load()
 		}
 	} else {

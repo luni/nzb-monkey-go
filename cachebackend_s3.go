@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/url"
@@ -13,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 )
 
 // s3OpTimeout bounds each individual S3 API call so a broken endpoint cannot
@@ -183,6 +185,53 @@ func (b *s3CacheBackend) open(ctx context.Context, obj cacheObject) (io.ReadClos
 	// streamed read, not just the request - a stalled body read must not
 	// block a scan forever
 	return &cancelOnCloseReader{ReadCloser: out.Body, cancel: cancel}, nil
+}
+
+func (b *s3CacheBackend) resultKey(serverKey, groupKey, name string) string {
+	return b.groupPrefix(serverKey, groupKey) + "results/" + name
+}
+
+func (b *s3CacheBackend) openNamed(ctx context.Context, serverKey, groupKey, name string) (io.ReadCloser, time.Time, error) {
+	callCtx, cancel := b.withTimeout(ctx)
+	out, err := b.client.GetObject(callCtx, &s3.GetObjectInput{
+		Bucket: aws.String(b.bucket),
+		Key:    aws.String(b.resultKey(serverKey, groupKey, name)),
+	})
+	if err != nil {
+		cancel()
+		var nsk *types.NoSuchKey
+		if errors.As(err, &nsk) {
+			return nil, time.Time{}, os.ErrNotExist
+		}
+		var nfe *types.NotFound
+		if errors.As(err, &nfe) {
+			return nil, time.Time{}, os.ErrNotExist
+		}
+		return nil, time.Time{}, err
+	}
+	var published time.Time
+	if out.LastModified != nil {
+		published = *out.LastModified
+	}
+	return &cancelOnCloseReader{ReadCloser: out.Body, cancel: cancel}, published, nil
+}
+
+func (b *s3CacheBackend) publishNamed(ctx context.Context, serverKey, groupKey, name, tmpPath string) error {
+	file, err := os.Open(tmpPath)
+	if err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	callCtx, cancel := b.withTimeout(ctx)
+	_, err = b.client.PutObject(callCtx, &s3.PutObjectInput{
+		Bucket: aws.String(b.bucket),
+		Key:    aws.String(b.resultKey(serverKey, groupKey, name)),
+		Body:   file,
+	})
+	cancel()
+	file.Close()
+	os.Remove(tmpPath)
+	return err
 }
 
 // cancelOnCloseReader cancels the operation context when the body is closed.

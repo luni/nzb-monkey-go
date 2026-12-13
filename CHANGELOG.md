@@ -10,6 +10,8 @@
 - directsearch: fix missing GROUP selection and pool poisoning on cancellation in the overview cache path, fix `~` expansion for cache_path
 - directsearch: new optional local overview cache (`cache`, `cache_path`, `cache_size` in section DIRECTSEARCH): scanned message ranges are stored gzip compressed and skipped on subsequent searches, for any search term and for partially overlapping ranges
 - searchengines: generic Newznab support - any Newznab indexer can be registered via the NEWZNAB config section and weighted in SEARCHENGINES
+- directsearch: compressed overview fetches via XZVER (RFC 8054, `compression` in section DIRECTSEARCH, default on) - cuts transferred overview data roughly 3-8x on supporting servers, with automatic fallback to plain requests
+- directsearch: result cache - each finished search stores its outcome (hit lines or miss marker) per server+group+header+date-window; an identical search is answered instantly for 24h, skipping even the boundary scan
 - directsearch: fix panic on connection close during in-flight overview reads - vendored nntp/nntpPool now close sockets without reading the QUIT reply (bufio.Reader is unsafe for concurrent use)
 - various bug fixes, stability improvements and extended test coverage including full pipeline integration tests
 - CI: GitHub Actions workflow running gofmt, go vet, race-enabled tests and cross-platform builds; dependabot enabled

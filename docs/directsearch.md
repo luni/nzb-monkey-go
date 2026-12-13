@@ -62,6 +62,11 @@ See the [configuration reference](configuration.md#directsearch) for all keys.
   running at the same time, which would multiply the connection usage.
 - `boundaries_scanner_step` / `boundaries_scanner_tolerance` - tuning of the
   boundary scan (defaults 500 / 30 s) - normally no need to change.
+- `compression` - request overview bodies compressed via XZVER (RFC 8054)
+  when the server supports it (default true). Most providers carry roughly
+  3-8x less data on the wire, which directly shortens cold scans. Servers
+  without XZVER are detected on the first request and fall back to plain
+  overviews automatically.
 
 ## Multiple servers (fallback)
 
@@ -126,6 +131,16 @@ cache_ttl = 0             # hours after publication a cached block expires (0 = 
 - The `cache` layout changed in this version. Files of the previous cache
   format are removed automatically on startup (only strictly recognized cache
   files - unrelated files in the cache directory are never touched).
+
+### Result cache
+
+On top of the overview blocks, each finished search stores its outcome in the
+namespace's `results/` directory: the matched overview lines on a hit, a bare
+marker on a miss. An identical search (same server, group, header and date
+window) is then answered instantly - even the boundary scan is skipped.
+Result objects expire after 24 hours so delayed message propagation can still
+surface, and they are excluded from `cache_size` accounting (they are a few
+hundred bytes each).
 
 ### Local backend
 

@@ -214,7 +214,8 @@ See [Direct search](directsearch.md) for how it works and tuning advice.
 | `one_instance_only` | `true` | Only allow one direct search at a time (avoids exceeding the connection limit). |
 | `boundaries_scanner_step` | `500` | Step size of the boundary scan that locates the first/last message for the date range. |
 | `boundaries_scanner_tolerance` | `30` | Tolerance in seconds for the boundary scan to consider a date close enough. |
-| `cache` | `false` | Cache scanned overview data - subsequent searches reuse it. |
+| `compression` | `true` | Request overview data compressed (XZVER) when the server supports it - typically 3-8x less transferred data. Automatically falls back to uncompressed requests if unsupported. |
+| `cache` | `false` | Cache scanned overview data - subsequent searches reuse it. Also stores per-search results, so an identical search is answered instantly for 24h. |
 | `cache_path` | `""` | Local backend: cache directory; defaults to the OS user cache dir (e.g. `~/.cache/nzb-monkey-go`). `~/` is expanded. |
 | `cache_size` | `500` | Local backend only: maximum cache size in MB; oldest blocks are evicted first. |
 | `cache_backend` | `"local"` | Cache backend: `local` or `s3`. |

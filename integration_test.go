@@ -394,7 +394,9 @@ cache_size = 100
 		t.Fatalf("cached run fetched %d overviews - expected fewer than the uncached %d\n%s",
 			overMessages.Load(), firstRunMessages, out)
 	}
-	if !strings.Contains(out, "served from cache") {
+	// the second run may be served by the result cache (skips the scan
+	// entirely) or by the block cache - both prove nothing was re-fetched
+	if !strings.Contains(out, "served from cache") && !strings.Contains(out, "Result cache") {
 		t.Fatalf("expected cache hit message in output:\n%s", out)
 	}
 	assertSavedNzb(t, saveDir)
