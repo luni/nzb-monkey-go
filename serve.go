@@ -198,6 +198,11 @@ func serve() {
 			if err := sabnzbdSimpleCall(sabnzbdBaseURL(), conf.Sabnzbd.Nzbkey, "resume"); err != nil {
 				Log.Debug("SABnzbd resume at startup skipped: %v", err)
 			}
+			// and release it on shutdown - a killed process never reaches
+			// the deferred release in runServeJob
+			registerShutdownHook(func() {
+				sabnzbdSimpleCall(sabnzbdBaseURL(), conf.Sabnzbd.Nzbkey, "resume")
+			})
 		}
 	}
 	state.authRequired = conf.Serve.SabnzbdAuth && state.sabLogin || conf.Serve.Token != ""

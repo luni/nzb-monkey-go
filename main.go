@@ -77,12 +77,24 @@ func init() {
 		exit := make(chan os.Signal, 1)
 		signal.Notify(exit, os.Interrupt, syscall.SIGINT, syscall.SIGTERM)
 		<-exit
+		for _, hook := range shutdownHooks {
+			hook()
+		}
 		logClose() // clean up
 		fmt.Println()
 		fmt.Println()
 		os.Exit(1)
 	}()
 
+}
+
+// shutdownHooks run on SIGINT/SIGTERM before the process exits. They give
+// subsystems a chance to release external state (e.g. a paused SABnzbd
+// queue) which defer statements cannot cover because os.Exit skips them.
+var shutdownHooks []func()
+
+func registerShutdownHook(fn func()) {
+	shutdownHooks = append(shutdownHooks, fn)
 }
 
 func main() {
