@@ -25,6 +25,18 @@ require (
 	gopkg.in/ini.v1 v1.68.0
 )
 
+// Vendored copies of the Tensai75 NNTP libraries (MIT/BSD licensed).
+// thirdparty/nntp adds Conn.CloseConn - a close that performs no reads on
+// the shared bufio.Reader - and thirdparty/nntpPool uses it in
+// NNTPConn.Close instead of `go Conn.Quit()`. Upstream Quit() reads the
+// QUIT reply, which races with any in-flight read on the same connection
+// and panics inside bufio (slice bounds out of range). See commit message
+// and the vendored sources for details; patches are meant to go upstream.
+replace (
+	github.com/Tensai75/nntp => ./thirdparty/nntp
+	github.com/Tensai75/nntpPool => ./thirdparty/nntpPool
+)
+
 require (
 	github.com/alexflint/go-scalar v1.2.0 // indirect
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.29 // indirect
