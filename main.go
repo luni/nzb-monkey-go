@@ -269,6 +269,11 @@ func exit(exitCode int) {
 
 	logClose() // clean up
 
+	if args.NoWait {
+		fmt.Println()
+		os.Exit(exitCode)
+	}
+
 	// pause before ending the program
 	fmt.Println()
 	for i := wait_time; i >= 0; i-- {
