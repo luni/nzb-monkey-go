@@ -29,6 +29,7 @@ type Args struct {
 	Debug       bool     `arg:"--debug" help:"logs output to log file"`
 	Register    bool     `arg:"--register" help:"register the NZBLNK protocol"`
 	Serve       bool     `arg:"--serve" help:"run as web service accepting NZBLNK URIs via a web page and API"`
+	NoWait      bool     `arg:"--no-wait" help:"exit immediately without the countdown pause (for non-interactive use)"`
 }
 
 // version information

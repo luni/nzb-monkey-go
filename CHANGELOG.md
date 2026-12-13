@@ -14,6 +14,7 @@
 - searchengines: generic Newznab support - any Newznab indexer can be registered via the NEWZNAB config section and weighted in SEARCHENGINES
 - directsearch: compressed overview fetches via XZVER (RFC 8054, `compression` in section DIRECTSEARCH, default on) - cuts transferred overview data roughly 3-8x on supporting servers, with automatic fallback to plain requests
 - directsearch: result cache - each finished search stores its outcome (hit lines or miss marker) per server+group+header+date-window; an identical search is answered instantly for 24h, skipping even the boundary scan
+- new `--no-wait` flag to skip the end-of-program countdown (used automatically by jobs submitted via the web interface)
 - directsearch: fix panic on connection close during in-flight overview reads - vendored nntp/nntpPool now close sockets without reading the QUIT reply (bufio.Reader is unsafe for concurrent use)
 - various bug fixes, stability improvements and extended test coverage including full pipeline integration tests
 - CI: GitHub Actions workflow running gofmt, go vet, race-enabled tests and cross-platform builds; dependabot enabled
