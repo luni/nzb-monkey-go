@@ -768,3 +768,64 @@ func writeGzStaging(t *testing.T, backend cacheBackend, lines []string) string {
 	}
 	return tmp.Name()
 }
+
+// TestPoolConnCloseDuringOverviewRead locks in the crash fix for the
+// vendored nntpPool: closing a pooled connection while its overview
+// reader is still active must neither panic nor leave the reader
+// goroutine blocked. Upstream Close() spawned `go Conn.Quit()`, and
+// Quit() reads the QUIT reply on the same bufio.Reader the overview
+// reader is parked on - concurrent use corrupts the reader and crashes
+// with "slice bounds out of range". Under -race this test also flags the
+// bufio access race on the unfixed code.
+func TestPoolConnCloseDuringOverviewRead(t *testing.T) {
+	server := newFakeNNTPServer(t, nil)
+	// stream slowly forever so the client read is in-flight at Close time
+	server.overResponder.Store(func(conn net.Conn, first, last int) {
+		if _, err := fmt.Fprintf(conn, "224 overview follows\r\n"); err != nil {
+			return
+		}
+		for i := first; ; i++ {
+			if _, err := fmt.Fprintf(conn, "%s\r\n", overviewLine(i, "noise", "a@b.c", "<x>", 100)); err != nil {
+				return
+			}
+			time.Sleep(time.Millisecond)
+		}
+	})
+	pool := testPool(t, server.port())
+
+	conn, err := pool.Get(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err = conn.Group(testGroup); err != nil {
+		t.Fatal(err)
+	}
+	reader, err := conn.OverviewReader(1, 100000)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	readErr := make(chan error, 1)
+	go func() {
+		for {
+			if _, err := reader.ReadString('\n'); err != nil {
+				readErr <- err
+				return
+			}
+		}
+	}()
+
+	// let the reader park inside ReadString on the streaming body
+	time.Sleep(100 * time.Millisecond)
+	conn.Close()
+
+	select {
+	case err := <-readErr:
+		if err == nil {
+			t.Fatal("reader should have failed after connection close")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("reader goroutine still blocked after connection close")
+	}
+	pool.Put(conn)
+}

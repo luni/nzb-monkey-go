@@ -533,15 +533,14 @@ func (ms *cachedScan) callWithTimeout(conn *nntpPool.NNTPConn, timeout time.Dura
 	}
 }
 
-// releaseStalledConn waits for an abandoned command goroutine to finish,
-// then closes the connection and returns its slot to the pool. Closing must
-// not happen while a command is still parked in a socket read: Quit() inside
-// the nntp lib would touch the same bufio.Reader concurrently. If the socket
-// never dies the goroutine simply leaks until the server drops it - the
-// pool slot is lost meanwhile, but the scan keeps running.
+// releaseStalledConn closes the connection of an abandoned command
+// goroutine, then waits for it to finish and returns the slot to the pool.
+// Closing first is safe (the pool's Close performs no reads) and is what
+// unblocks a goroutine parked in a socket read on a dead server - without
+// it the goroutine would leak until the server drops the connection.
 func (ms *cachedScan) releaseStalledConn(done <-chan error, conn *nntpPool.NNTPConn) {
-	<-done
 	conn.Close()
+	<-done
 	ms.pool.Put(conn)
 }
 
@@ -550,13 +549,14 @@ type readResult struct {
 	err  error
 }
 
-// releaseChunkConn is the read-loop variant of releaseStalledConn: it waits
-// for the overview reader goroutine to exit (it closes resultChan on
-// return), then closes the connection and returns its slot to the pool.
+// releaseChunkConn is the read-loop variant of releaseStalledConn: it
+// closes the connection (unblocking a read parked on a dead server), drains
+// resultChan until the overview reader goroutine exits (it closes the
+// channel on return), then returns the slot to the pool.
 func (ms *cachedScan) releaseChunkConn(conn *nntpPool.NNTPConn, resultChan <-chan readResult) {
+	conn.Close()
 	for range resultChan {
 	}
-	conn.Close()
 	ms.pool.Put(conn)
 }
 
