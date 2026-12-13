@@ -28,13 +28,14 @@
   .nzblnk { max-width: 22rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   a { color: inherit; }
   .row { display: flex; gap: .5rem; align-items: center; }
+  .row input[type=text] { flex: 1; margin: 0; }
   .hidden { display: none; }
 </style>
 </head>
 <body>
 <h1>nzb-monkey-go</h1>
 
-<div id="loginCard" class="card hidden">
+<form id="loginCard" class="card hidden">
   <div id="loginUserFields">
     <label>Username <input type="text" id="loginUser" autocomplete="username"></label>
     <label>Password <input type="password" id="loginPass" autocomplete="current-password"></label>
@@ -42,17 +43,19 @@
   <div id="loginTokenField" class="hidden">
     <label>Access token <input type="password" id="loginToken"></label>
   </div>
-  <button id="loginBtn">Log in</button>
+  <button type="submit" id="loginBtn">Log in</button>
   <span id="loginMsg" class="err"></span>
-</div>
+</form>
 
 <div id="main" class="hidden">
-  <div class="card">
+  <form id="submitForm" class="card">
     <label for="nzblnk">NZBLNK</label>
-    <input type="text" id="nzblnk" placeholder="nzblnk://?t=...&h=...&p=...&g=...&d=...">
-    <button id="submitBtn">Submit</button>
+    <div class="row">
+      <input type="text" id="nzblnk" placeholder="nzblnk://?t=...&h=...&p=...&g=...&d=...">
+      <button type="submit" id="submitBtn">Submit</button>
+    </div>
     <span id="submitMsg"></span>
-  </div>
+  </form>
 
   <div class="card">
     <table>
@@ -113,7 +116,8 @@ async function init() {
   }
 }
 
-$('loginBtn').onclick = async () => {
+$('loginCard').onsubmit = async (e) => {
+  e.preventDefault();
   const body = $('loginTokenField').classList.contains('hidden')
     ? { username: $('loginUser').value, password: $('loginPass').value }
     : { password: $('loginToken').value };
@@ -128,7 +132,8 @@ $('loginBtn').onclick = async () => {
   } catch (e) { $('loginMsg').textContent = 'login failed'; }
 };
 
-$('submitBtn').onclick = async () => {
+$('submitForm').onsubmit = async (e) => {
+  e.preventDefault();
   const nzblnk = $('nzblnk').value.trim();
   if (!nzblnk) { $('submitMsg').textContent = 'enter a NZBLNK'; return; }
   try {
