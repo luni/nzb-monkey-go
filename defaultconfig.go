@@ -64,9 +64,9 @@ addpaused = false
 compression = "none"
 # Timeout in seconds for the connection (default = 30)
 timeout = 30
-# Path to a sabnzbd.ini file to import settings from; the enabled server
-# with the lowest priority and the API key/host settings are read from it
-# (default = "", disabled)
+# Path to a sabnzbd.ini file to import settings from; all enabled servers
+# (in priority order, used as fallbacks by the direct search) and the API
+# key/host settings are read from it (default = "", disabled)
 ini = ""
 # Use the usenet server credentials from sabnzbd.ini for the direct search
 # (only fills values that are not configured in DIRECTSEARCH, default = true)

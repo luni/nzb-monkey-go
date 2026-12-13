@@ -216,6 +216,91 @@ boundaries_scanner_tolerance = 60
 	}
 }
 
+// TestIntegrationDirectsearchServerFallback exercises the multi-server
+// fallback: the imported sabnzbd.ini contains a dead primary server
+// (priority 0) and a working backup (priority 15). The scan must move on to
+// the backup and still produce the NZB.
+func TestIntegrationDirectsearchServerFallback(t *testing.T) {
+
+	server := newFakeNNTPServer(t, func(first, last int) []string {
+		var lines []string
+		for i := first; i <= last; i++ {
+			subject := fmt.Sprintf("noise-%d [01/01] - \"noise-%d.part01.rar\" yEnc (1/1)", i, i)
+			if i == 50 {
+				subject = "fallback-needle [01/01] - \"fallback-needle-50.part01.rar\" yEnc (1/1)"
+			}
+			lines = append(lines, overviewLine(i, subject, "poster@example.com", fmt.Sprintf("<%d@x>", i), 100))
+		}
+		return lines
+	})
+	server.groupHigh.Store(1000)
+	probe := overviewLine(1, "x", "y", "z", 1)
+	parsed, err := time.Parse("Mon, 02 Jan 2006 15:04:05 -0700", strings.Split(probe, "\t")[3])
+	if err != nil {
+		t.Fatalf("fake server date not parseable: %v", err)
+	}
+	unixDate := parsed.Unix()
+
+	// dead primary on an unused port + the fake server as backup
+	sabIniPath := writeSabnzbdIni(t, fmt.Sprintf(`[misc]
+api_key = TESTAPIKEY123
+
+[servers]
+[[dead.primary]]
+host = 127.0.0.1
+port = 1
+ssl = 0
+username = dead_u
+password = dead_p
+connections = 4
+enable = 1
+priority = 0
+
+[[backup.farm]]
+host = 127.0.0.1
+port = %d
+ssl = 0
+username = u
+password = p
+connections = 4
+enable = 1
+priority = 15
+`, server.port()))
+
+	saveDir := t.TempDir()
+	extra := fmt.Sprintf(`[SABNZBD]
+ini = "%s"
+use_server_credentials = true
+
+[DIRECTSEARCH]
+skip_check = true
+hours = 24
+forward_hours = 24
+step = 50
+overview_timeout = 10
+overview_retries = 1
+use_ansi_codes = false
+show_counter = false
+one_instance_only = false
+boundaries_scanner_step = 20
+boundaries_scanner_tolerance = 60
+`, filepath.ToSlash(sabIniPath))
+	cfgPath := writeIntegrationConfig(t, "directsearch = 1", saveDir, extra)
+
+	nzblnk := fmt.Sprintf("nzblnk:?t=Integration.Title&h=fallback-needle&g=alt.binaries.test&d=%d", unixDate)
+	out, code := runIntegration(t, cfgPath, nzblnk)
+	if code != 0 {
+		t.Fatalf("expected exit code 0, got %d\n%s", code, out)
+	}
+	if !strings.Contains(out, "backup.farm") {
+		t.Fatalf("expected the scan to fall back to the backup server, output:\n%s", out)
+	}
+	nzb := assertSavedNzb(t, saveDir)
+	if !strings.Contains(nzb, "fallback-needle") {
+		t.Fatalf("saved NZB does not contain the needle:\n%s", nzb)
+	}
+}
+
 // countCacheObjects counts published v2 block objects anywhere under the
 // cache root.
 func countCacheObjects(t *testing.T, cacheDir string) int {

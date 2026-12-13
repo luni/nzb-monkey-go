@@ -40,24 +40,12 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		return nil
 	}
 
-	// validate config and arguments
-	if conf.Directsearch.Username == "" || conf.Directsearch.Password == "" {
-		return errors.New("no or incomplete credentials for usenet server")
-	}
-	if conf.Directsearch.Host == "" {
-		return errors.New("no usenet server host provided")
-	}
-	if conf.Directsearch.Port <= 0 || conf.Directsearch.Port > 65535 {
-		return errors.New("invalid usenet server port")
-	}
+	// validate arguments
 	if len(args.Groups) == 0 {
 		return errors.New("no groups provided")
 	}
 	if args.UnixDate == 0 {
 		return errors.New("no date provided")
-	}
-	if conf.Directsearch.Connections <= 0 {
-		conf.Directsearch.Connections = 20
 	}
 	if conf.Directsearch.Hours <= 0 {
 		conf.Directsearch.Hours = 12
@@ -100,11 +88,89 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		defer lock.Unlock()
 	}
 
+	// try each configured usenet server until one produces results; a miss
+	// or a failure on one server falls back to the next (different provider,
+	// different retention)
+	servers := directSearchServerList()
+	resultsBefore := len(results)
+	var lastErr error
+	for i := range servers {
+		server := &servers[i]
+		if err := validateUsenetServer(server); err != nil {
+			if len(servers) == 1 {
+				return err
+			}
+			Log.Warn("Skipping usenet server '%s': %v", server.Name, err)
+			continue
+		}
+		if len(servers) > 1 {
+			Log.Info("Trying usenet server '%s' (%d/%d)", server.Name, i+1, len(servers))
+		}
+		if err := directSearchOnServer(server, name); err != nil {
+			Log.Error("Direct search on usenet server '%s' failed: %v", server.Name, err)
+			lastErr = err
+			continue
+		}
+		if len(results) > resultsBefore {
+			return nil
+		}
+		if i+1 < len(servers) {
+			Log.Warn("No result on usenet server '%s' - trying next server", server.Name)
+		}
+	}
+	return lastErr
+}
+
+// directSearchServerList returns the usenet servers to try in order. Without
+// an imported server list the flat DIRECTSEARCH fields form the single entry.
+func directSearchServerList() []UsenetServer {
+	if len(conf.Directsearch.Servers) > 0 {
+		return conf.Directsearch.Servers
+	}
+	return []UsenetServer{{
+		Name:        conf.Directsearch.Host,
+		Host:        conf.Directsearch.Host,
+		Port:        conf.Directsearch.Port,
+		SSL:         conf.Directsearch.SSL,
+		SkipCheck:   conf.Directsearch.SkipCheck,
+		Username:    conf.Directsearch.Username,
+		Password:    conf.Directsearch.Password,
+		Connections: conf.Directsearch.Connections,
+	}}
+}
+
+func validateUsenetServer(s *UsenetServer) error {
+	if s.Username == "" || s.Password == "" {
+		return errors.New("no or incomplete credentials for usenet server")
+	}
+	if s.Host == "" {
+		return errors.New("no usenet server host provided")
+	}
+	if s.Port <= 0 || s.Port > 65535 {
+		return errors.New("invalid usenet server port")
+	}
+	if s.Connections <= 0 {
+		s.Connections = 20
+	}
+	return nil
+}
+
+// directSearchOnServer runs the boundaries and message scan for every group
+// against one usenet server. Per-group scan errors are logged and treated
+// like an empty result; an error is returned only when the server itself
+// cannot be used (connection or initialization failure).
+func directSearchOnServer(server *UsenetServer, name string) error {
+
 	// initialize nntp pool
-	if err := initNntpPool(); err != nil {
+	if err := initNntpPool(server); err != nil {
 		return err
-	} else {
-		defer pool.Close()
+	}
+	defer pool.Close()
+
+	if conf.Directsearch.Cache && cacheStore != nil {
+		// providers number articles independently - keep the cache
+		// namespace per server
+		cacheServerKey = namespaceKey(fmt.Sprintf("%s:%d", strings.ToLower(server.Host), server.Port))
 	}
 
 	// initialize direct search
@@ -116,7 +182,7 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		return err
 	}
 	directSearchConfig := nntpDirectSearch.DirectSearchConfig{
-		Connections:                uint(conf.Directsearch.Connections),
+		Connections:                uint(server.Connections),
 		Step:                       uint(conf.Directsearch.Step),
 		OverviewRetries:            uint(conf.Directsearch.OverviewRetries),
 		OverviewTimeout:            uint(conf.Directsearch.OverviewTimeout),
@@ -153,7 +219,7 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		Log.Info("Searching in group '%s' ...", group)
 
 		var nzbFiles []*nzbparser.Nzb
-		nzbFiles, searchInGroupError = searchInGroup(group)
+		nzbFiles, searchInGroupError = searchInGroup(group, server)
 		if searchInGroupError != nil {
 			Log.Error(searchInGroupError.Error())
 			continue
@@ -264,13 +330,10 @@ func initCacheBackend() {
 		conf.Directsearch.Cache = false
 		return
 	}
-	// the namespace key uses only host and port - never credentials - so a
-	// provider resetting its article numbers requires clearing its namespace
-	cacheServerKey = namespaceKey(fmt.Sprintf("%s:%d", strings.ToLower(conf.Directsearch.Host), conf.Directsearch.Port))
 	Log.Info("Using %s", cacheStore.description())
 }
 
-func searchInGroup(group string) ([]*nzbparser.Nzb, error) {
+func searchInGroup(group string, server *UsenetServer) ([]*nzbparser.Nzb, error) {
 
 	// switch to group
 	if err := directSearch.SwitchToGroup(group); err != nil {
@@ -292,7 +355,7 @@ func searchInGroup(group string) ([]*nzbparser.Nzb, error) {
 	// scan messages for header
 	Log.Info("Scanning messages %v to %v (%v messages in total)", FormatNumberWithApostrophe(boundaries.FirstMessage.MessageID), FormatNumberWithApostrophe(boundaries.LastMessage.MessageID), FormatNumberWithApostrophe(totalSearchRange))
 	startTime := time.Now()
-	nzbFiles, stats, err := scanForHeader(group, boundaries)
+	nzbFiles, stats, err := scanForHeader(group, boundaries, server)
 	if err != nil {
 		return nil, fmt.Errorf("failed to scan messages: %v", err)
 	}
@@ -378,7 +441,7 @@ type scanStats struct {
 	peakBytesPerSecond    uint64
 }
 
-func scanForHeader(group string, boundaries nntpDirectSearch.BoundariesScannerResult) ([]*nzbparser.Nzb, scanStats, error) {
+func scanForHeader(group string, boundaries nntpDirectSearch.BoundariesScannerResult, server *UsenetServer) ([]*nzbparser.Nzb, scanStats, error) {
 
 	var stats scanStats
 	firstMessageID := boundaries.FirstMessage.MessageID
@@ -418,7 +481,7 @@ func scanForHeader(group string, boundaries nntpDirectSearch.BoundariesScannerRe
 			namespaceKey(group),
 			cacheTTLDuration,
 			args.Header,
-			uint(conf.Directsearch.Connections),
+			uint(server.Connections),
 			uint(conf.Directsearch.OverviewRetries),
 			uint(conf.Directsearch.OverviewTimeout),
 			iterationFunc,

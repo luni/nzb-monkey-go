@@ -132,6 +132,23 @@ type DirectSearch struct {
 	CacheS3AccessKey           string `ini:"cache_s3_access_key"`
 	CacheS3SecretKey           string `ini:"cache_s3_secret_key"`
 	CacheS3PathStyle           bool   `ini:"cache_s3_path_style"`
+	// Servers lists additional usenet servers in fallback order. It is
+	// populated by the sabnzbd.ini import (all enabled servers by priority)
+	// and cannot be configured directly; without it the flat fields above
+	// form the single server entry.
+	Servers []UsenetServer `ini:"-"`
+}
+
+// UsenetServer describes one NNTP server used by the direct search.
+type UsenetServer struct {
+	Name        string
+	Host        string
+	Port        int
+	SSL         bool
+	SkipCheck   bool
+	Username    string
+	Password    string
+	Connections int
 }
 
 // configuration structure

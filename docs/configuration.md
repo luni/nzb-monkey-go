@@ -57,7 +57,7 @@ Uploads the NZB to SABnzbd via its API.
 | `compression` | `"none"` | Upload compression: `none` or `zip` (gzip). |
 | `timeout` | `30` | Connection timeout in seconds. |
 | `ini` | `""` | Path to a `sabnzbd.ini` file to import settings from (see below). |
-| `use_server_credentials` | `true` | Fill empty `DIRECTSEARCH` credentials from the enabled usenet server with the lowest priority in `sabnzbd.ini`. |
+| `use_server_credentials` | `true` | Fill empty `DIRECTSEARCH` credentials from the enabled usenet servers in `sabnzbd.ini` (in priority order, used as fallbacks). |
 
 ### sabnzbd.ini import
 
@@ -66,8 +66,10 @@ only into fields that are empty in the nzb-monkey-go configuration; explicitly
 configured values always win:
 
 - API key and web interface host/port/SSL into `SABNZBD`
-- the enabled usenet server with the lowest priority (host, port, SSL, username,
-  password, connection limit) into `DIRECTSEARCH` when `use_server_credentials = true`
+- all enabled usenet servers in priority order (host, port, SSL, username,
+  password, connection limit each) into `DIRECTSEARCH` when
+  `use_server_credentials = true`. The lowest-priority-number server is tried
+  first; on a miss or failure the direct search falls back to the next one.
 
 ```ini
 [SABNZBD]

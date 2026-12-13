@@ -31,26 +31,42 @@ func importSabnzbdIni(c *Configuration, path string) error {
 		return err
 	}
 
-	// import the enabled usenet server when no directsearch host is configured
+	// import the enabled usenet servers when no directsearch host is
+	// configured - all of them, in priority order, as a fallback list
 	if c.Sabnzbd.UseServerCreds && c.Directsearch.Host == "" {
-		if server := selectSabnzbdServer(sabIni); server != nil {
-			c.Directsearch.Host = server.Key("host").String()
-			if port := server.Key("port").MustInt(0); port > 0 {
-				c.Directsearch.Port = port
+		var names []string
+		for _, s := range selectSabnzbdServers(sabIni) {
+			c.Directsearch.Servers = append(c.Directsearch.Servers, UsenetServer{
+				Name:        strings.Trim(s.Name(), "[]"),
+				Host:        s.Key("host").String(),
+				Port:        s.Key("port").MustInt(0),
+				SSL:         s.Key("ssl").MustBool(false),
+				SkipCheck:   c.Directsearch.SkipCheck,
+				Username:    s.Key("username").String(),
+				Password:    s.Key("password").String(),
+				Connections: s.Key("connections").MustInt(0),
+			})
+			names = append(names, s.Key("host").String())
+		}
+		if len(c.Directsearch.Servers) > 0 {
+			// keep the flat fields in sync with the highest priority
+			// server so single-server consumers keep working
+			first := c.Directsearch.Servers[0]
+			c.Directsearch.Host = first.Host
+			if first.Port > 0 {
+				c.Directsearch.Port = first.Port
 			}
-			c.Directsearch.SSL = server.Key("ssl").MustBool(false)
+			c.Directsearch.SSL = first.SSL
 			if c.Directsearch.Username == "" {
-				c.Directsearch.Username = server.Key("username").String()
+				c.Directsearch.Username = first.Username
 			}
 			if c.Directsearch.Password == "" {
-				c.Directsearch.Password = server.Key("password").String()
+				c.Directsearch.Password = first.Password
 			}
-			if c.Directsearch.Connections <= 0 {
-				if conns := server.Key("connections").MustInt(0); conns > 0 {
-					c.Directsearch.Connections = conns
-				}
+			if c.Directsearch.Connections <= 0 && first.Connections > 0 {
+				c.Directsearch.Connections = first.Connections
 			}
-			Log.Info("Imported usenet server '%s' from sabnzbd.ini for directsearch", server.Key("host").String())
+			Log.Info("Imported usenet server(s) %s from sabnzbd.ini for directsearch", strings.Join(names, ", "))
 		}
 	}
 
@@ -84,11 +100,11 @@ func importSabnzbdIni(c *Configuration, path string) error {
 	return nil
 }
 
-// selectSabnzbdServer returns the enabled usenet server section with the
-// lowest priority number (0 = highest priority in SABnzbd), or nil when no
-// server is enabled. ini.v1 keeps SABnzbd's [[name]] subsections as literal
-// "[name]" section names, so server sections are identified by their keys.
-func selectSabnzbdServer(sabIni *ini.File) *ini.Section {
+// selectSabnzbdServers returns all enabled usenet server sections sorted by
+// ascending priority number (0 = highest priority in SABnzbd). ini.v1 keeps
+// SABnzbd's [[name]] subsections as literal "[name]" section names, so server
+// sections are identified by their keys.
+func selectSabnzbdServers(sabIni *ini.File) []*ini.Section {
 	var enabled []*ini.Section
 	for _, section := range sabIni.Sections() {
 		name := section.Name()
@@ -103,13 +119,10 @@ func selectSabnzbdServer(sabIni *ini.File) *ini.Section {
 		}
 		enabled = append(enabled, section)
 	}
-	if len(enabled) == 0 {
-		return nil
-	}
 	sort.Slice(enabled, func(i, j int) bool {
 		return enabled[i].Key("priority").MustInt(0) < enabled[j].Key("priority").MustInt(0)
 	})
-	return enabled[0]
+	return enabled
 }
 
 // sabnzbdBaseURL builds the API base URL from the SABNZBD target config.
