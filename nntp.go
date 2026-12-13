@@ -11,19 +11,19 @@ var (
 	pool nntpPool.ConnectionPool
 )
 
-func initNntpPool() error {
+func initNntpPool(server *UsenetServer) error {
 	var err error
 
 	pool, err = nntpPool.New(&nntpPool.Config{
-		Name:                  "",
-		Host:                  conf.Directsearch.Host,
-		Port:                  uint32(conf.Directsearch.Port),
-		SSL:                   conf.Directsearch.SSL,
-		SkipSSLCheck:          conf.Directsearch.SkipCheck,
-		User:                  conf.Directsearch.Username,
-		Pass:                  conf.Directsearch.Password,
+		Name:                  server.Name,
+		Host:                  server.Host,
+		Port:                  uint32(server.Port),
+		SSL:                   server.SSL,
+		SkipSSLCheck:          server.SkipCheck,
+		User:                  server.Username,
+		Pass:                  server.Password,
 		ConnWaitTime:          time.Duration(10) * time.Second,
-		MaxConns:              uint32(conf.Directsearch.Connections),
+		MaxConns:              uint32(server.Connections),
 		IdleTimeout:           30 * time.Second,
 		HealthCheck:           true,
 		MaxConnErrors:         3,

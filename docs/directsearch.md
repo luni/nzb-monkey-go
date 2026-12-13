@@ -63,6 +63,21 @@ See the [configuration reference](configuration.md#directsearch) for all keys.
 - `boundaries_scanner_step` / `boundaries_scanner_tolerance` - tuning of the
   boundary scan (defaults 500 / 30 s) - normally no need to change.
 
+## Multiple servers (fallback)
+
+The direct search can try more than one usenet server. Right now the list is
+populated by the [sabnzbd.ini import](configuration.md#sabnzbdini-import) -
+every enabled server lands in it, sorted by ascending SABnzbd priority (0
+first). The flat `DIRECTSEARCH` credentials act as the single-server setup;
+configuring a `host` there disables the import entirely.
+
+Each server is tried in order with its own credentials and its own
+`connections` limit. When a server fails or finds nothing in any group, the
+search moves on to the next one - useful because retention and completion
+differ per provider. Overview caches are namespaced per server, so a backup
+provider builds its own cache (article numbers are never shared across
+providers).
+
 ## Overview cache
 
 Directsearch can cache downloaded overview data so subsequent searches skip

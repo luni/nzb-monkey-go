@@ -88,6 +88,20 @@ func TestSelectSabnzbdServer(t *testing.T) {
 	if c.Directsearch.Connections != 10 {
 		t.Fatalf("unexpected connections import: %d", c.Directsearch.Connections)
 	}
+	// all enabled servers land in the fallback list in priority order;
+	// reader.c is disabled and must not appear
+	if len(c.Directsearch.Servers) != 2 {
+		t.Fatalf("expected 2 servers imported, got %d", len(c.Directsearch.Servers))
+	}
+	if c.Directsearch.Servers[0].Host != "news.b.example" || c.Directsearch.Servers[1].Host != "news.a.example" {
+		t.Fatalf("servers not in priority order: %q then %q", c.Directsearch.Servers[0].Host, c.Directsearch.Servers[1].Host)
+	}
+	if c.Directsearch.Servers[0].Name != "reader.b.example" || c.Directsearch.Servers[0].Username != "user_b" || c.Directsearch.Servers[0].Port != 119 {
+		t.Fatalf("unexpected first server entry: %+v", c.Directsearch.Servers[0])
+	}
+	if c.Directsearch.Servers[1].Connections != 50 || !c.Directsearch.Servers[1].SSL || c.Directsearch.Servers[1].Port != 563 {
+		t.Fatalf("unexpected second server entry: %+v", c.Directsearch.Servers[1])
+	}
 	if c.Sabnzbd.Nzbkey != "TESTAPIKEY123" || c.Sabnzbd.Host != "10.0.0.1" || c.Sabnzbd.Port != 8080 {
 		t.Fatalf("unexpected SABNZBD target import: %q %q %d", c.Sabnzbd.Nzbkey, c.Sabnzbd.Host, c.Sabnzbd.Port)
 	}
