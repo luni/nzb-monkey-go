@@ -141,6 +141,10 @@ $('submitForm').onsubmit = async (e) => {
     const d = await r.json();
     if (!r.ok) { $('submitMsg').textContent = d.error || 'submit failed'; return; }
     $('submitMsg').textContent = 'queued as job ' + d.id;
+    const params = new URLSearchParams(nzblnk.slice(nzblnk.indexOf('?') + 1));
+    if (!params.get('g') || !params.get('d')) {
+      $('submitMsg').textContent += ' - note: no group/date parameters, the direct search cannot locate this post';
+    }
     $('nzblnk').value = '';
     poll();
   } catch (e) { /* auth already handled */ }

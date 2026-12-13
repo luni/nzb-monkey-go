@@ -40,12 +40,13 @@ func nzbdirectsearch(engine SearchEngine, name string) error {
 		return nil
 	}
 
-	// validate arguments
+	// validate arguments - without both parameters the post can never be
+	// located, so make it explicit rather than a generic engine failure
 	if len(args.Groups) == 0 {
-		return errors.New("no groups provided")
+		return errors.New("no group provided - the direct search needs the 'g' parameter(s) of the NZBLNK to locate the post")
 	}
 	if args.UnixDate == 0 {
-		return errors.New("no date provided")
+		return errors.New("no date provided - the direct search needs the 'd' parameter of the NZBLNK to locate the post")
 	}
 	if conf.Directsearch.Hours <= 0 {
 		conf.Directsearch.Hours = 12
