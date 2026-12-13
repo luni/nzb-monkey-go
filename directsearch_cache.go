@@ -4,6 +4,9 @@ import (
 	"bufio"
 	"compress/gzip"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"html"
 	"io"
@@ -101,6 +104,13 @@ type cachedScan struct {
 	messagesRead atomic.Uint64
 	bytesRead    atomic.Uint64
 	cachedRead   atomic.Uint64
+	// compressOK reports whether the server accepts XZVER - false once a
+	// compressed request was refused, so later block fetches skip it
+	compressOK atomic.Bool
+	// matchedLines collects the raw overview lines that produced results -
+	// they are what the result cache stores and replays
+	matchedLines      []string
+	matchedLinesMutex sync.Mutex
 	// activity ticks on any transfer/replay/dispatch progress and drives
 	// the stall watchdog - unlike messagesRead it also advances for
 	// out-of-window lines of rounded-out block fetches
@@ -108,12 +118,12 @@ type cachedScan struct {
 	iteration func()
 }
 
-func newCachedScan(ctx context.Context, pool nntpPool.ConnectionPool, group string, backend cacheBackend, serverKey string, groupKey string, ttl time.Duration, header string, connections uint, retries uint, timeoutSeconds uint, iterationFunc func()) *cachedScan {
+func newCachedScan(ctx context.Context, pool nntpPool.ConnectionPool, group string, backend cacheBackend, serverKey string, groupKey string, ttl time.Duration, header string, connections uint, retries uint, timeoutSeconds uint, compression bool, iterationFunc func()) *cachedScan {
 	scanCtx, cancel := context.WithCancel(ctx)
 	if iterationFunc == nil {
 		iterationFunc = func() {}
 	}
-	return &cachedScan{
+	scan := &cachedScan{
 		ctx:            scanCtx,
 		ctxCancel:      cancel,
 		pool:           pool,
@@ -132,6 +142,8 @@ func newCachedScan(ctx context.Context, pool nntpPool.ConnectionPool, group stri
 		results:        make(map[string]map[string]nzbparser.NzbFile),
 		iteration:      iterationFunc,
 	}
+	scan.compressOK.Store(compression)
+	return scan
 }
 
 func (ms *cachedScan) reportError(err error) {
@@ -165,6 +177,9 @@ func (ms *cachedScan) lineScanner() {
 		if strings.Contains(strings.ToLower(subject), ms.headerLower) {
 			if parsed, err := subjectparser.Parse(subject); err == nil {
 				ms.addResult(overview, parsed)
+				ms.matchedLinesMutex.Lock()
+				ms.matchedLines = append(ms.matchedLines, line)
+				ms.matchedLinesMutex.Unlock()
 			}
 		}
 		ms.countMessage()
@@ -388,6 +403,20 @@ func (ms *cachedScan) fetchBlockOnce(block uint64) error {
 	var reader *bufio.Reader
 	if err := ms.callWithTimeout(conn, 3*ms.timeout, func() error {
 		var err error
+		if ms.compressOK.Load() {
+			reader, err = conn.OverviewReaderCompressed(int(fetchFirst), int(fetchLast))
+			if err == nil {
+				return nil
+			}
+			var nntpErr nntp.Error
+			if !errors.As(err, &nntpErr) {
+				// stream-level failure (e.g. no zlib data) - the conn may
+				// hold unread bytes, drop it via the caller's error path
+				return err
+			}
+			// the server refused the compressed request - do not ask again
+			ms.compressOK.Store(false)
+		}
 		reader, err = conn.OverviewReader(int(fetchFirst), int(fetchLast))
 		return err
 	}); err != nil {
@@ -682,8 +711,12 @@ fetch:
 	if ms.ctx.Err() != nil {
 		return nil, ms.ctx.Err()
 	}
+	return ms.collectResults(), nil
+}
 
-	// collect results (same assembly as nntpDirectSearch.MessageScanner)
+// collectResults assembles the collected raw hits into NZB objects (same
+// assembly as nntpDirectSearch.MessageScanner).
+func (ms *cachedScan) collectResults() []*nzbparser.Nzb {
 	var nzbFiles []*nzbparser.Nzb
 	for _, hit := range ms.results {
 		var nzb = &nzbparser.Nzb{}
@@ -698,7 +731,124 @@ fetch:
 		}
 		nzbFiles = append(nzbFiles, nzb)
 	}
-	return nzbFiles, nil
+	return nzbFiles
+}
+
+// resultTTL bounds how long a stored search result stays valid. It is
+// intentionally short: a cached miss suppresses re-scanning, but messages
+// can still propagate into the scanned window after the first search.
+const resultTTL = 24 * time.Hour
+
+// resultName derives the deterministic result object name for one search:
+// a 16-hex sha256 prefix over header + date window. The object lives in the
+// namespace's results directory, so server and group are already covered.
+func resultName(header string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d", strings.ToLower(header), startDate, endDate)))
+	return fmt.Sprintf("r%s.res.gz", hex.EncodeToString(sum[:])[:16])
+}
+
+// lookupSearchResult reports a previously stored outcome of this exact
+// search. found=false means no usable result object exists - a missing,
+// expired, unreadable or foreign-format object all count as absent.
+func lookupSearchResult(backend cacheBackend, serverKey, group, header string) (hit bool, lines []string, found bool) {
+	rc, published, err := backend.openNamed(context.Background(), serverKey, namespaceKey(group), resultName(header))
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			Log.Warn("Result cache: failed to open result object: %v", err)
+		}
+		return false, nil, false
+	}
+	defer rc.Close()
+	if time.Since(published) > resultTTL {
+		return false, nil, false
+	}
+	gz, err := gzip.NewReader(rc)
+	if err != nil {
+		Log.Warn("Result cache: failed to read result object: %v", err)
+		return false, nil, false
+	}
+	content, err := io.ReadAll(gz)
+	if err != nil {
+		Log.Warn("Result cache: failed to read result object: %v", err)
+		return false, nil, false
+	}
+	text := string(content)
+	if rest, ok := strings.CutPrefix(text, "hit\n"); ok {
+		lines = strings.Split(rest, "\n")
+		if len(lines) > 0 && lines[len(lines)-1] == "" {
+			lines = lines[:len(lines)-1]
+		}
+		return true, lines, true
+	}
+	if strings.TrimSpace(text) == "miss" {
+		return false, nil, true
+	}
+	Log.Warn("Result cache: unrecognized result object content")
+	return false, nil, false
+}
+
+// replayMatchedLines re-runs the normal subject parsing pipeline on cached
+// result lines so a stored hit produces exactly the NZB a live scan would.
+func replayMatchedLines(group, header string, lines []string) []*nzbparser.Nzb {
+	ms := newCachedScan(context.Background(), nil, group, nil, "", "", 0, header, 0, 0, 0, false, nil)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ms.lineScanner()
+	}()
+	for _, line := range lines {
+		ms.linesChan <- line
+	}
+	close(ms.linesChan)
+	wg.Wait()
+	return ms.collectResults()
+}
+
+// storeResult records the scan outcome in the result cache: the matched raw
+// overview lines on a hit, a bare marker on a miss. An identical later
+// search can then skip the scan entirely. Best effort - failures warn only.
+func (ms *cachedScan) storeResult() {
+	ms.matchedLinesMutex.Lock()
+	lines := append([]string(nil), ms.matchedLines...)
+	ms.matchedLinesMutex.Unlock()
+	var payload strings.Builder
+	if len(lines) == 0 {
+		payload.WriteString("miss\n")
+	} else {
+		payload.WriteString("hit\n")
+		for _, line := range lines {
+			payload.WriteString(line)
+			payload.WriteString("\n")
+		}
+	}
+	tmp, err := os.CreateTemp(ms.backend.stagingDir(), ".fetch-*.tmp")
+	if err != nil {
+		Log.Warn("Result cache: failed to stage result object: %v", err)
+		return
+	}
+	gz := gzip.NewWriter(tmp)
+	if _, err := gz.Write([]byte(payload.String())); err != nil {
+		gz.Close()
+		tmp.Close()
+		os.Remove(tmp.Name())
+		Log.Warn("Result cache: failed to write result object: %v", err)
+		return
+	}
+	if err := gz.Close(); err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		Log.Warn("Result cache: failed to write result object: %v", err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmp.Name())
+		Log.Warn("Result cache: failed to write result object: %v", err)
+		return
+	}
+	if err := ms.backend.publishNamed(context.Background(), ms.serverKey, ms.groupKey, resultName(ms.header), tmp.Name()); err != nil {
+		Log.Warn("Result cache: failed to publish result object: %v", err)
+	}
 }
 
 // maintainCache runs best-effort cache maintenance after a scan: delete

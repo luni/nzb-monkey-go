@@ -49,6 +49,16 @@ type cacheBackend interface {
 	// publish atomically moves a completed staged temp file into the cache
 	// and returns the resulting object. The temp file is consumed either way.
 	publish(ctx context.Context, serverKey, groupKey string, block uint64, dateStr string, tmpPath string) (cacheObject, error)
+	// openNamed streams one exact object addressed by its plain name inside
+	// the namespace's results directory - used for result objects, which are
+	// addressed directly instead of being listed. It also returns the
+	// object's publication time for TTL checks. A missing object must
+	// surface as an error matching errors.Is(err, os.ErrNotExist).
+	openNamed(ctx context.Context, serverKey, groupKey, name string) (io.ReadCloser, time.Time, error)
+	// publishNamed atomically moves a staged temp file into the namespace's
+	// results directory under the given plain name. The temp file is
+	// consumed either way.
+	publishNamed(ctx context.Context, serverKey, groupKey, name, tmpPath string) error
 	// delete removes one exact object. Best effort semantics at call sites.
 	delete(ctx context.Context, obj cacheObject) error
 	// stagingDir is the local directory for in-progress fetch temp files.
@@ -271,6 +281,39 @@ func (b *localCacheBackend) listAll(ctx context.Context) ([]cacheObject, error) 
 
 func (b *localCacheBackend) open(ctx context.Context, obj cacheObject) (io.ReadCloser, error) {
 	return os.Open(obj.key)
+}
+
+// resultsDir is the namespace subdirectory holding named result objects.
+// It sits inside the group namespace but is skipped by block listing since
+// scanObjects ignores directories.
+func (b *localCacheBackend) resultsDir(serverKey, groupKey string) string {
+	return filepath.Join(b.groupDir(serverKey, groupKey), "results")
+}
+
+func (b *localCacheBackend) openNamed(ctx context.Context, serverKey, groupKey, name string) (io.ReadCloser, time.Time, error) {
+	path := filepath.Join(b.resultsDir(serverKey, groupKey), name)
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, time.Time{}, err
+	}
+	return file, info.ModTime(), nil
+}
+
+func (b *localCacheBackend) publishNamed(ctx context.Context, serverKey, groupKey, name, tmpPath string) error {
+	dir := b.resultsDir(serverKey, groupKey)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, filepath.Join(dir, name)); err != nil {
+		os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func (b *localCacheBackend) publish(ctx context.Context, serverKey, groupKey string, block uint64, dateStr string, tmpPath string) (cacheObject, error) {

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"fmt"
 	"io"
@@ -25,6 +26,10 @@ type fakeNNTPServer struct {
 	overRanges  atomic.Int64
 	overLog     chan string
 	overHandler func(first, last int) []string
+	// xzver reports whether the server answers XZVER - when true the
+	// overview body is sent zlib-compressed like a real RFC 8054 response
+	xzver      atomic.Bool
+	xzverCalls atomic.Int64
 	// group low/high article numbers reported by the GROUP command -
 	// atomic because tests may grow the high-water mark mid-scan
 	groupLow  atomic.Int64
@@ -106,6 +111,36 @@ func (s *fakeNNTPServer) handleConn(conn net.Conn) {
 		case strings.HasPrefix(upper, "GROUP"):
 			groupSelected = true
 			fmt.Fprintf(conn, "211 1000 %d %d %s\r\n", s.groupLow.Load(), s.groupHigh.Load(), strings.TrimSpace(cmd[5:]))
+		case strings.HasPrefix(upper, "XZVER "):
+			s.xzverCalls.Add(1)
+			if !groupSelected {
+				fmt.Fprintf(conn, "412 No Group Selected\r\n")
+				continue
+			}
+			if !s.xzver.Load() {
+				fmt.Fprintf(conn, "500 unknown command\r\n")
+				continue
+			}
+			parts := strings.Fields(cmd)
+			if len(parts) < 2 {
+				fmt.Fprintf(conn, "502 error\r\n")
+				continue
+			}
+			s.overRanges.Add(1)
+			s.overLog <- parts[1]
+			rangeParts := strings.SplitN(parts[1], "-", 2)
+			first, _ := strconv.Atoi(rangeParts[0])
+			last := first
+			if len(rangeParts) == 2 {
+				last, _ = strconv.Atoi(rangeParts[1])
+			}
+			fmt.Fprintf(conn, "224 Overview Information Follows [COMPRESS=GZIP]\r\n")
+			zw := zlib.NewWriter(conn)
+			for _, line := range s.overHandler(first, last) {
+				fmt.Fprintf(zw, "%s\r\n", line)
+			}
+			fmt.Fprintf(zw, ".\r\n")
+			zw.Close()
 		case strings.HasPrefix(upper, "OVER ") || strings.HasPrefix(upper, "XOVER "):
 			// a real server requires a selected group before overview queries
 			if !groupSelected {
@@ -202,7 +237,7 @@ func testLocalBackend(t *testing.T) *localCacheBackend {
 }
 
 func newTestScan(ctx context.Context, pool nntpPool.ConnectionPool, backend cacheBackend, header string, ttl time.Duration) *cachedScan {
-	return newCachedScan(ctx, pool, testGroup, backend, testServerKey, testGroupKey, ttl, header, 4, 0, 5, nil)
+	return newCachedScan(ctx, pool, testGroup, backend, testServerKey, testGroupKey, ttl, header, 4, 0, 5, false, nil)
 }
 
 // publishTestObject writes a gzipped block object through the backend's
@@ -576,7 +611,7 @@ func TestCachedScanInterruptedFetchRetry(t *testing.T) {
 		fmt.Fprintf(conn, ".\r\n")
 	})
 
-	scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "retry-needle", 4, 2, 5, nil)
+	scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "retry-needle", 4, 2, 5, false, nil)
 	nzbFiles, err := scan.run(100, 300)
 	if err != nil {
 		t.Fatalf("scan failed: %v", err)
@@ -612,7 +647,7 @@ func TestCachedScanStalledOverviewFailsInsteadOfHanging(t *testing.T) {
 	backend := testLocalBackend(t)
 
 	// timeoutSeconds=1 -> command timeout of 3s, retries=0 -> a single attempt
-	scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "needle", 4, 0, 1, nil)
+	scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "needle", 4, 0, 1, false, nil)
 	done := make(chan error, 1)
 	go func() {
 		_, err := scan.run(100, 200)
@@ -653,7 +688,7 @@ func TestCachedScanPoolAcquireTimeout(t *testing.T) {
 	pool := testPool(t, uint32(listener.Addr().(*net.TCPAddr).Port))
 	backend := testLocalBackend(t)
 
-	scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "needle", 4, 0, 5, nil)
+	scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "needle", 4, 0, 5, false, nil)
 	scan.acquireTimeout = 500 * time.Millisecond
 	done := make(chan error, 1)
 	go func() {
@@ -828,4 +863,144 @@ func TestPoolConnCloseDuringOverviewRead(t *testing.T) {
 		t.Fatal("reader goroutine still blocked after connection close")
 	}
 	pool.Put(conn)
+}
+
+// TestFetchBlockCompressed verifies that overview blocks are fetched via
+// XZVER when compression is enabled and the server supports it, and that
+// decompressed lines flow through the normal pipeline unchanged.
+func TestFetchBlockCompressed(t *testing.T) {
+	needles := map[int]string{
+		150: "zip-needle [01/01] - \"zip-needle.part01.rar\" yEnc (1/1)",
+	}
+	server := newFakeNNTPServer(t, noiseHandler(needles))
+	server.xzver.Store(true)
+	pool := testPool(t, server.port())
+	backend := testLocalBackend(t)
+
+	scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "zip-needle", 4, 0, 5, true, nil)
+	nzbFiles, err := scan.run(100, 300)
+	if err != nil {
+		t.Fatalf("compressed scan failed: %v", err)
+	}
+	if got := server.xzverCalls.Load(); got == 0 {
+		t.Fatal("expected XZVER requests but none were made")
+	}
+	if len(nzbFiles) != 1 || len(nzbFiles[0].Files) != 1 {
+		t.Fatalf("expected the needle from the compressed body, got %+v", nzbFiles)
+	}
+	if scan.messagesRead.Load() != 201 {
+		t.Fatalf("expected 201 messages processed, got %d", scan.messagesRead.Load())
+	}
+}
+
+// TestFetchBlockCompressionFallback verifies that a server refusing XZVER
+// makes the scan fall back to plain overview requests, and that the refusal
+// disables compression for all later requests.
+func TestFetchBlockCompressionFallback(t *testing.T) {
+	needles := map[int]string{
+		150: "fb-needle [01/01] - \"fb-needle.part01.rar\" yEnc (1/1)",
+	}
+	server := newFakeNNTPServer(t, noiseHandler(needles))
+	// xzver stays false - the fake refuses XZVER with "500 unknown command"
+	pool := testPool(t, server.port())
+	backend := testLocalBackend(t)
+
+	scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "fb-needle", 4, 0, 5, true, nil)
+	nzbFiles, err := scan.run(100, 300)
+	if err != nil {
+		t.Fatalf("fallback scan failed: %v", err)
+	}
+	if len(nzbFiles) != 1 {
+		t.Fatalf("expected the needle via the uncompressed fallback, got %+v", nzbFiles)
+	}
+	if server.overRanges.Load() == 0 {
+		t.Fatal("expected plain OVER/XOVER requests after the XZVER refusal")
+	}
+	if scan.compressOK.Load() {
+		t.Fatal("compression should be disabled after the first refusal")
+	}
+}
+
+// TestCompressedSequentialBlocksSameConn fetches two blocks over a
+// single-connection pool - if the compressed reader over-read into the
+// next response, the second request on the reused connection would fail.
+func TestCompressedSequentialBlocksSameConn(t *testing.T) {
+	server := newFakeNNTPServer(t, noiseHandler(nil))
+	server.xzver.Store(true)
+	pool, err := nntpPool.New(&nntpPool.Config{
+		Host:         "127.0.0.1",
+		Port:         server.port(),
+		SSL:          false,
+		User:         "user",
+		Pass:         "pass",
+		MaxConns:     1,
+		ConnWaitTime: 2 * time.Second,
+		IdleTimeout:  5 * time.Second,
+		HealthCheck:  false,
+	}, 0)
+	if err != nil {
+		t.Fatalf("failed to create pool: %v", err)
+	}
+	t.Cleanup(pool.Close)
+	backend := testLocalBackend(t)
+
+	scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "nothing", 1, 0, 5, true, nil)
+	// two blocks serialised on the single connection
+	if _, err := scan.run(100, 20100); err != nil {
+		t.Fatalf("sequential compressed fetch failed: %v", err)
+	}
+	if got := server.xzverCalls.Load(); got != 2 {
+		t.Fatalf("expected exactly 2 XZVER calls on the reused connection, got %d", got)
+	}
+}
+
+// TestResultCacheHitAndMiss stores both outcomes through storeResult and
+// verifies lookupSearchResult reports them, and that a stored hit replays
+// into the same NZB set a live scan produced.
+func TestResultCacheHitAndMiss(t *testing.T) {
+	oldStart, oldEnd := startDate, endDate
+	startDate, endDate = 111, 222
+	t.Cleanup(func() { startDate, endDate = oldStart, oldEnd })
+
+	needles := map[int]string{
+		150: "rc-needle [01/01] - \"rc-needle.part01.rar\" yEnc (1/1)",
+	}
+	server := newFakeNNTPServer(t, noiseHandler(needles))
+	pool := testPool(t, server.port())
+	backend := testLocalBackend(t)
+
+	// hit case
+	scan := newTestScan(context.Background(), pool, backend, "rc-needle", 0)
+	live, err := scan.run(100, 200)
+	if err != nil {
+		t.Fatalf("scan failed: %v", err)
+	}
+	scan.storeResult()
+	hit, lines, found := lookupSearchResult(backend, testServerKey, testGroup, "rc-needle")
+	if !found || !hit || len(lines) == 0 {
+		t.Fatalf("expected stored hit with lines, got hit=%v lines=%d found=%v", hit, len(lines), found)
+	}
+	replayed := replayMatchedLines(testGroup, "rc-needle", lines)
+	if len(replayed) != len(live) {
+		t.Fatalf("replay produced %d nzbs, live scan %d", len(replayed), len(live))
+	}
+	if replayed[0].Files[0].Filename != live[0].Files[0].Filename {
+		t.Fatalf("replay mismatch: %q vs %q", replayed[0].Files[0].Filename, live[0].Files[0].Filename)
+	}
+
+	// miss case
+	scanMiss := newTestScan(context.Background(), pool, backend, "rc-absent", 0)
+	if _, err := scanMiss.run(100, 200); err != nil {
+		t.Fatalf("miss scan failed: %v", err)
+	}
+	scanMiss.storeResult()
+	hit, _, found = lookupSearchResult(backend, testServerKey, testGroup, "rc-absent")
+	if !found || hit {
+		t.Fatalf("expected stored miss, got hit=%v found=%v", hit, found)
+	}
+
+	// unrelated search must not be found
+	if _, _, found = lookupSearchResult(backend, testServerKey, testGroup, "rc-other"); found {
+		t.Fatal("unrelated search must not hit the result cache")
+	}
 }
