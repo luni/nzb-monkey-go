@@ -1,7 +1,13 @@
 # Development
 
 NZB Monkey Go is a single Go module in the repository root - no internal packages,
-just files grouped by concern.
+just files grouped by concern. The patched NNTP libraries in `thirdparty/` are
+nested modules for licensing/upstream comparison reasons; root-level `./...`
+commands compile them through the root module's `replace` directives, but do not
+run the nested module tests. Run `go test -race ./...` in `thirdparty/nntp` as
+well when changing the vendored NNTP code. `thirdparty/nntpPool` cannot be
+tested standalone until its `CloseConn` dependency exists in an upstream nntp
+release.
 
 ## Build and test
 
@@ -9,6 +15,7 @@ just files grouped by concern.
 go build ./...
 go vet ./...
 go test -race ./...
+(cd thirdparty/nntp && go vet ./... && go test -race ./...)
 ```
 
 The test suite uses only local fake servers (a fake NNTP server and HTTP test

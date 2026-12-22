@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -28,6 +29,65 @@ func (f faker) Close() error {
 	return nil
 }
 
+type stagedReader struct {
+	lines [][]byte
+	next  int
+}
+
+func newStagedReader(s string) *stagedReader {
+	parts := strings.SplitAfter(s, "\n")
+	lines := make([][]byte, 0, len(parts))
+	for _, part := range parts {
+		if part != "" {
+			lines = append(lines, []byte(part))
+		}
+	}
+	return &stagedReader{lines: lines}
+}
+
+func (r *stagedReader) Read(p []byte) (int, error) {
+	if r.next >= len(r.lines) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.lines[r.next])
+	if n == len(r.lines[r.next]) {
+		r.next++
+		return n, nil
+	}
+	r.lines[r.next] = r.lines[r.next][n:]
+	return n, nil
+}
+
+func TestSetDeadlines(t *testing.T) {
+	deadline := time.Now().Add(time.Minute)
+
+	conn := &Conn{conn: faker{}}
+	if err := conn.SetDeadline(deadline); err == nil {
+		t.Fatal("SetDeadline should report when the underlying connection does not support deadlines")
+	}
+	if err := conn.SetReadDeadline(deadline); err == nil {
+		t.Fatal("SetReadDeadline should report when the underlying connection does not support deadlines")
+	}
+	if err := conn.SetWriteDeadline(deadline); err == nil {
+		t.Fatal("SetWriteDeadline should report when the underlying connection does not support deadlines")
+	}
+
+	server, client := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+
+	conn = &Conn{conn: client}
+	if err := conn.SetDeadline(deadline); err != nil {
+		t.Fatalf("SetDeadline failed: %v", err)
+	}
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		t.Fatalf("SetReadDeadline failed: %v", err)
+	}
+	if err := conn.SetWriteDeadline(deadline); err != nil {
+		t.Fatalf("SetWriteDeadline failed: %v", err)
+	}
+}
+
 func TestBasics(t *testing.T) {
 	basicServer = strings.Join(strings.Split(basicServer, "\n"), "\r\n")
 	basicClient = strings.Join(strings.Split(basicClient, "\n"), "\r\n")
@@ -36,7 +96,7 @@ func TestBasics(t *testing.T) {
 	var fake faker
 	fake.Writer = &cmdbuf
 
-	conn := &Conn{conn: fake, r: bufio.NewReader(strings.NewReader(basicServer))}
+	conn := &Conn{conn: fake, r: bufio.NewReader(newStagedReader(basicServer))}
 
 	// Test some global commands that don't take arguments
 	if _, err := conn.Capabilities(); err != nil {
@@ -160,8 +220,8 @@ Body.
 		t.Fatal("overview shouldn't error: " + err.Error())
 	}
 	expectedOverviews := []MessageOverview{
-		MessageOverview{10, "Subject10", "Author <author@server>", time.Date(2003, 10, 18, 18, 0, 0, 0, time.FixedZone("", 1800)), "<d@e.f>", []string{}, 1000, 9, []string{}},
-		MessageOverview{11, "Subject11", "", time.Date(2003, 10, 18, 19, 0, 0, 0, time.FixedZone("", 1800)), "<e@f.g>", []string{"<d@e.f>", "<a@b.c>"}, 2000, 18, []string{"Extra stuff"}},
+		{10, "Subject10", "Author <author@server>", time.Date(2003, 10, 18, 18, 0, 0, 0, time.FixedZone("", 1800)), "<d@e.f>", []string{}, 1000, 9, []string{}},
+		{11, "Subject11", "", time.Date(2003, 10, 18, 19, 0, 0, 0, time.FixedZone("", 1800)), "<e@f.g>", []string{"<d@e.f>", "<a@b.c>"}, 2000, 18, []string{"Extra stuff"}},
 	}
 
 	if len(overviews) != len(expectedOverviews) {

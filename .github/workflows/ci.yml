@@ -34,6 +34,15 @@ jobs:
       - name: Test
         run: go test -race ./...
 
+      # thirdparty/nntp is a nested module and is not covered by ./... from the root
+      - name: Vet vendored nntp
+        working-directory: thirdparty/nntp
+        run: go vet ./...
+
+      - name: Test vendored nntp
+        working-directory: thirdparty/nntp
+        run: go test -race ./...
+
   build:
     runs-on: ubuntu-latest
     strategy:
