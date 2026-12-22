@@ -506,7 +506,7 @@ var execServeJob = func(ctx context.Context, nzblnk string, log func([]byte)) er
 	if err != nil {
 		return err
 	}
-	cmd := exec.CommandContext(ctx, exe, "--config", confPath, "--no-wait", nzblnk)
+	cmd := exec.CommandContext(ctx, exe, "--config", confFile, "--no-wait", nzblnk)
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return err

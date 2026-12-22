@@ -49,6 +49,8 @@ func (w *fileWriter) Close() error {
 var (
 	loggerFile  *os.File
 	logWriter   *fileWriter
+	logWriterMu sync.Mutex
+	logClosed   bool
 	logger      *log.Logger
 	logInitOnce sync.Once
 	Log         = Logger{
@@ -148,8 +150,17 @@ func initLogger(file string) {
 		exit(1)
 	}
 	if loggerFile, err = os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err == nil {
-		logWriter = &fileWriter{f: loggerFile}
-		logger = log.New(logWriter, "", log.Ldate|log.Ltime)
+		writer := &fileWriter{f: loggerFile}
+		logWriterMu.Lock()
+		closeWriter := logClosed
+		if !closeWriter {
+			logWriter = writer
+		}
+		logWriterMu.Unlock()
+		if closeWriter {
+			writer.Close()
+		}
+		logger = log.New(writer, "", log.Ldate|log.Ltime)
 		logger.Printf("INFO: %s %s started", appName, appVersion)
 	} else {
 		color.Set(color.FgRed)
@@ -161,7 +172,11 @@ func initLogger(file string) {
 
 func logClose() {
 	// clean up
-	if logWriter != nil {
-		logWriter.Close()
+	logWriterMu.Lock()
+	logClosed = true
+	writer := logWriter
+	logWriterMu.Unlock()
+	if writer != nil {
+		writer.Close()
 	}
 }

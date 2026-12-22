@@ -149,7 +149,7 @@ func TestLoadConfigDetailed(t *testing.T) {
 // a NEWZNAB entry must register a dynamic engine that resolves through
 // SEARCHENGINES weights like a builtin
 func TestLoadConfigNewznab(t *testing.T) {
-	confPath = writeConfig(t, `
+	confFile = writeConfig(t, `
 [GENERAL]
 target = "EXECUTE"
 

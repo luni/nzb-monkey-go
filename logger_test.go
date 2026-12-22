@@ -69,6 +69,7 @@ func TestLoggerConcurrentInit(t *testing.T) {
 	logInitOnce = sync.Once{}
 	loggerFile = nil
 	logWriter = nil
+	logClosed = false
 	logger = nil
 	args.Debug = true
 	defer func() { args.Debug = false; logClose() }()
@@ -98,6 +99,7 @@ func TestLoggerDebugDisabled(t *testing.T) {
 	logInitOnce = sync.Once{}
 	loggerFile = nil
 	logWriter = nil
+	logClosed = false
 	logger = nil
 	args.Debug = false
 
@@ -159,6 +161,7 @@ func TestLoggerConcurrentClose(t *testing.T) {
 	logInitOnce = sync.Once{}
 	loggerFile = nil
 	logWriter = nil
+	logClosed = false
 	logger = nil
 	args.Debug = true
 	defer func() { args.Debug = false }()
@@ -181,10 +184,63 @@ func TestLoggerConcurrentClose(t *testing.T) {
 	Log.Debug("after close")
 }
 
+// closing while the first lazy initialization is still publishing the
+// writer must not race (run with -race to verify)
+func TestLoggerConcurrentCloseDuringInit(t *testing.T) {
+	logFile = filepath.Join(t.TempDir(), "test.log")
+	logInitOnce = sync.Once{}
+	loggerFile = nil
+	logWriter = nil
+	logClosed = false
+	logger = nil
+	args.Debug = true
+	defer func() { args.Debug = false; logClose() }()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				logClose()
+			}
+		}
+	}()
+
+	initLogger(logFile)
+	close(stop)
+	wg.Wait()
+}
+
+// a close that wins the shutdown race prevents later lazy initialization
+// from leaving a new log file open behind the shutdown path
+func TestLogCloseBeforeInit(t *testing.T) {
+	logFile = filepath.Join(t.TempDir(), "test.log")
+	logInitOnce = sync.Once{}
+	loggerFile = nil
+	logWriter = nil
+	logClosed = false
+	logger = nil
+	args.Debug = true
+	defer func() { args.Debug = false }()
+
+	logClose()
+	initLogger(logFile)
+	if logWriter != nil {
+		t.Fatal("writer was published despite logging being closed")
+	}
+	Log.Debug("write after close")
+}
+
 // logClose without an initialized logger must be a no-op
 func TestLogCloseUninitialized(t *testing.T) {
 	loggerFile = nil
 	logWriter = nil
+	logClosed = false
 	logger = nil
 	logClose()
 }
