@@ -1,7 +1,7 @@
 github.com/Tensai75/fslock v0.0.0-20160525022230-4d5c94c67b4b h1:cIyQFFzZ0gEGYfYc3eDaT4CdKbAesw30StnmDu25BQA=
 github.com/Tensai75/fslock v0.0.0-20160525022230-4d5c94c67b4b/go.mod h1:QkUQCVuqU6M58UvdHqOgRIWgpk/rboMXF1R4LeqowB8=
-github.com/Tensai75/nntpDirectSearch v0.2.2 h1:cnruOyNVqUCzRwHGSg6tdvfHHet5stO7iUy5nOtU86U=
-github.com/Tensai75/nntpDirectSearch v0.2.2/go.mod h1:3CfvZWtMgrJIiESvhTyZ98S1GZHNKfiU+mKDqnFtSuc=
+github.com/Tensai75/nntpDirectSearch v0.2.3 h1:6Xn+lJu9aKH8RUVn3Ldwzb5CQ/d5dYqt6Qa3lhSXhXM=
+github.com/Tensai75/nntpDirectSearch v0.2.3/go.mod h1:Cz7EPjHHn+mvK2udCkcCz+fUjAZhSmTvzwA9bRNPO10=
 github.com/Tensai75/nzbparser v0.1.0 h1:6RppAuWFahqu/kKjWO5Br0xuEYcxGz+XBTxYc+qvPo4=
 github.com/Tensai75/nzbparser v0.1.0/go.mod h1:IUIIaeGaYp2dLAAF29BWYeKTfI4COvXaeQAzQiTOfMY=
 github.com/Tensai75/subjectparser v0.1.1 h1:SAlaEKUmaalt4QH+UFBzEP6iHqA994iouFqvFPSM9y0=

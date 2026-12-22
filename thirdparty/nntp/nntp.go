@@ -57,6 +57,12 @@ type Conn struct {
 	close bool
 }
 
+type deadlineConn interface {
+	SetDeadline(time.Time) error
+	SetReadDeadline(time.Time) error
+	SetWriteDeadline(time.Time) error
+}
+
 // A Group gives information about a single news group on the server.
 type Group struct {
 	Name string
@@ -231,6 +237,42 @@ func DialTLS(network, addr string, config *tls.Config) (*Conn, error) {
 func (c *Conn) body() io.Reader {
 	c.br = &bodyReader{c: c}
 	return c.br
+}
+
+// SetDeadline sets the read and write deadlines associated with the connection.
+func (c *Conn) SetDeadline(t time.Time) error {
+	if c.close {
+		return ProtocolError("connection closed")
+	}
+	conn, ok := c.conn.(deadlineConn)
+	if !ok {
+		return ProtocolError("connection does not support deadlines")
+	}
+	return conn.SetDeadline(t)
+}
+
+// SetReadDeadline sets the read deadline associated with the connection.
+func (c *Conn) SetReadDeadline(t time.Time) error {
+	if c.close {
+		return ProtocolError("connection closed")
+	}
+	conn, ok := c.conn.(deadlineConn)
+	if !ok {
+		return ProtocolError("connection does not support deadlines")
+	}
+	return conn.SetReadDeadline(t)
+}
+
+// SetWriteDeadline sets the write deadline associated with the connection.
+func (c *Conn) SetWriteDeadline(t time.Time) error {
+	if c.close {
+		return ProtocolError("connection closed")
+	}
+	conn, ok := c.conn.(deadlineConn)
+	if !ok {
+		return ProtocolError("connection does not support deadlines")
+	}
+	return conn.SetWriteDeadline(t)
 }
 
 // readStrings reads a list of strings from the NNTP connection,
