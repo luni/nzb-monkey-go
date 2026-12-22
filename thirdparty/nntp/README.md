@@ -5,6 +5,7 @@ An NNTP (news) Client package for go (golang). Forked from [nntp-go](http://code
 ## Updates
 
 - added SetDeadline, SetReadDeadline, and SetWriteDeadline support
+- added XZVER compressed overview support (unstandardized; Astraweb and Diablo dialects)
 - added IHAVE command
 - use XOVER if OVER is unrecognized
 - set overview.Bytes to 0 if bytes value is empty

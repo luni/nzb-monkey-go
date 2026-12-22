@@ -224,8 +224,10 @@ one_instance_only = true
 boundaries_scanner_step = 500
 # Tolerance in seconds for the boundaries scanner to consider a date close enough to the target (default = 30)
 boundaries_scanner_tolerance = 30
-# Request overview data compressed (XZVER) if the usenet server supports it - reduces
-# the transferred data by roughly 3-8x (default = true, automatically falls back if unsupported)
+# Request overview data compressed (XZVER) if the cached overview scanner is
+# used and the usenet server supports it - reduces the transferred data by
+# roughly 3-8x (default = true, requires cache = true, automatically falls
+# back if unsupported)
 compression = true
 # Cache downloaded message overviews locally and serve already scanned message ranges
 # from the cache instead of the usenet server (default = false)

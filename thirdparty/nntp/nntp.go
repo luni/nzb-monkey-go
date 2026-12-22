@@ -9,7 +9,6 @@ package nntp
 import (
 	"bufio"
 	"bytes"
-	"compress/zlib"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -481,22 +480,21 @@ func ParseOverviewLine(line string) (MessageOverview, error) {
 	return overview, nil
 }
 
-// OverviewReaderCompressed is like OverviewReader but requests the overview
-// data zlib-compressed via the XZVER command (RFC 8054), which most
-// high-volume providers support. The returned reader yields the decompressed
-// body - including the terminating "." line - so the contract matches the
-// uncompressed variant exactly.
+// OverviewReaderCompressed is like OverviewReader but requests compressed
+// overview data via the unstandardized XZVER command. It supports the
+// yEnc-framed deflate variant documented by Astraweb and the binary
+// zlib-stream variant used by Diablo-based servers.
+// The returned reader yields the decompressed body - including the terminating
+// "." line - so the contract matches the uncompressed variant exactly.
 func (c *Conn) OverviewReaderCompressed(begin, end int) (*bufio.Reader, error) {
 	if _, _, err := c.cmd(224, "XZVER %d-%d", begin, end); err != nil {
 		return nil, err
 	}
-	// c.r implements io.ByteReader, so the zlib reader consumes exactly the
-	// compressed stream - bytes of following responses stay buffered
-	zr, err := zlib.NewReader(c.r)
+	reader, err := newCompressedOverviewReader(c.r)
 	if err != nil {
 		return nil, err
 	}
-	return bufio.NewReaderSize(zr, 128*1024), nil
+	return bufio.NewReaderSize(reader, 128*1024), nil
 }
 
 // Overview returns a reader for overviews of all messages in the current group with message number between

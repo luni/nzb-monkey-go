@@ -62,11 +62,12 @@ See the [configuration reference](configuration.md#directsearch) for all keys.
   running at the same time, which would multiply the connection usage.
 - `boundaries_scanner_step` / `boundaries_scanner_tolerance` - tuning of the
   boundary scan (defaults 500 / 30 s) - normally no need to change.
-- `compression` - request overview bodies compressed via XZVER (RFC 8054)
-  when the server supports it (default true). Most providers carry roughly
-  3-8x less data on the wire, which directly shortens cold scans. Servers
-  without XZVER are detected on the first request and fall back to plain
-  overviews automatically.
+- `compression` - request overview bodies compressed via XZVER when the
+  cached overview scanner is used and the server supports it (default true,
+  requires `cache = true`). XZVER is not standardized; both the Astraweb
+  yEnc-framed deflate variant and the binary zlib-stream variant used by
+  Diablo-based servers are supported. Unsupported or broken compressed
+  responses fall back to plain overviews automatically.
 
 ## Multiple servers (fallback)
 

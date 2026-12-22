@@ -2,10 +2,13 @@ package main
 
 import (
 	"bufio"
+	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
 	"context"
 	"fmt"
+	"hash/crc32"
 	"io"
 	"net"
 	"os"
@@ -19,6 +22,15 @@ import (
 	"github.com/Tensai75/nntpPool"
 )
 
+type fakeXZVERFormat int
+
+const (
+	fakeXZVERDiablo fakeXZVERFormat = iota
+	fakeXZVERAstraweb
+	fakeXZVERCorrupt
+	fakeXZVERTruncatedZlib
+)
+
 // fakeNNTPServer implements the minimal NNTP subset used by the pool: greeting,
 // AUTHINFO, MODE, GROUP, DATE and OVER for a fixed message range.
 type fakeNNTPServer struct {
@@ -26,10 +38,11 @@ type fakeNNTPServer struct {
 	overRanges  atomic.Int64
 	overLog     chan string
 	overHandler func(first, last int) []string
-	// xzver reports whether the server answers XZVER - when true the
-	// overview body is sent zlib-compressed like a real RFC 8054 response
-	xzver      atomic.Bool
-	xzverCalls atomic.Int64
+	// xzver reports whether the server answers XZVER. xzverFormat selects
+	// the wire dialect sent when it does.
+	xzver       atomic.Bool
+	xzverCalls  atomic.Int64
+	xzverFormat atomic.Value
 	// group low/high article numbers reported by the GROUP command -
 	// atomic because tests may grow the high-water mark mid-scan
 	groupLow  atomic.Int64
@@ -58,6 +71,7 @@ func newFakeNNTPServer(t *testing.T, overHandler func(first, last int) []string)
 	s.groupLow.Store(1)
 	s.groupHigh.Store(100000)
 	s.stallPrefix.Store("")
+	s.xzverFormat.Store(fakeXZVERDiablo)
 	go s.serve()
 	t.Cleanup(func() {
 		s.listener.Close()
@@ -134,13 +148,19 @@ func (s *fakeNNTPServer) handleConn(conn net.Conn) {
 			if len(rangeParts) == 2 {
 				last, _ = strconv.Atoi(rangeParts[1])
 			}
-			fmt.Fprintf(conn, "224 Overview Information Follows [COMPRESS=GZIP]\r\n")
-			zw := zlib.NewWriter(conn)
-			for _, line := range s.overHandler(first, last) {
-				fmt.Fprintf(zw, "%s\r\n", line)
+			lines := s.overHandler(first, last)
+			format, _ := s.xzverFormat.Load().(fakeXZVERFormat)
+			switch format {
+			case fakeXZVERAstraweb:
+				writeFakeAstrawebXZVER(conn, lines)
+			case fakeXZVERCorrupt:
+				fmt.Fprintf(conn, "224 Overview Information Follows [COMPRESS=GZIP]\r\nnot a compressed stream\r\n")
+			case fakeXZVERTruncatedZlib:
+				writeFakeTruncatedZlibXZVER(conn, lines)
+				return
+			default:
+				writeFakeDiabloXZVER(conn, lines)
 			}
-			fmt.Fprintf(zw, ".\r\n")
-			zw.Close()
 		case strings.HasPrefix(upper, "OVER ") || strings.HasPrefix(upper, "XOVER "):
 			// a real server requires a selected group before overview queries
 			if !groupSelected {
@@ -176,6 +196,73 @@ func (s *fakeNNTPServer) handleConn(conn net.Conn) {
 			fmt.Fprintf(conn, "502 unsupported\r\n")
 		}
 	}
+}
+
+func writeFakeDiabloXZVER(w io.Writer, lines []string) {
+	fmt.Fprintf(w, "224 Overview Information Follows [COMPRESS=GZIP]\r\n")
+	zw := zlib.NewWriter(w)
+	for _, line := range lines {
+		fmt.Fprintf(zw, "%s\r\n", line)
+	}
+	fmt.Fprintf(zw, ".\r\n")
+	zw.Close()
+}
+
+func writeFakeTruncatedZlibXZVER(w io.Writer, lines []string) {
+	fmt.Fprintf(w, "224 Overview Information Follows [COMPRESS=GZIP]\r\n")
+	var compressed bytes.Buffer
+	zw := zlib.NewWriter(&compressed)
+	for _, line := range lines {
+		fmt.Fprintf(zw, "%s\r\n", line)
+	}
+	fmt.Fprintf(zw, ".\r\n")
+	zw.Close()
+	data := compressed.Bytes()
+	if len(data) > 4 {
+		data = data[:len(data)/2]
+	}
+	w.Write(data)
+}
+
+func writeFakeAstrawebXZVER(w io.Writer, lines []string) {
+	var compressed bytes.Buffer
+	zw, _ := flate.NewWriter(&compressed, flate.DefaultCompression)
+	for _, line := range lines {
+		fmt.Fprintf(zw, "%s\r\n", line)
+	}
+	zw.Close()
+
+	fmt.Fprintf(w, "224 compressed data follows\r\n")
+	fmt.Fprintf(w, "=ybegin line=128 size=-1\r\n")
+	w.Write(yencEncodeForTest(compressed.Bytes()))
+	fmt.Fprintf(w, "=yend crc32=%08x\r\n", crc32.ChecksumIEEE(compressed.Bytes()))
+	fmt.Fprintf(w, ".\r\n")
+}
+
+func yencEncodeForTest(data []byte) []byte {
+	var out bytes.Buffer
+	line := make([]byte, 0, 128)
+	flush := func() {
+		if len(line) == 0 {
+			return
+		}
+		out.Write(line)
+		out.WriteString("\r\n")
+		line = line[:0]
+	}
+	for _, b := range data {
+		c := b + 42
+		if c == 0 || c == '\n' || c == '\r' || c == '=' {
+			line = append(line, '=')
+			c += 64
+		}
+		line = append(line, c)
+		if len(line) >= 128 {
+			flush()
+		}
+	}
+	flush()
+	return out.Bytes()
 }
 
 // overviewLine builds a minimal RFC 3977 overview line.
@@ -893,6 +980,88 @@ func TestFetchBlockCompressed(t *testing.T) {
 	}
 }
 
+func TestFetchBlockCompressedAstraweb(t *testing.T) {
+	needles := map[int]string{
+		150: "zip-needle [01/01] - \"zip-needle.part01.rar\" yEnc (1/1)",
+	}
+	server := newFakeNNTPServer(t, noiseHandler(needles))
+	server.xzver.Store(true)
+	server.xzverFormat.Store(fakeXZVERAstraweb)
+	pool := testPool(t, server.port())
+	backend := testLocalBackend(t)
+
+	scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "zip-needle", 4, 0, 5, true, nil)
+	nzbFiles, err := scan.run(100, 300)
+	if err != nil {
+		t.Fatalf("Astraweb-format compressed scan failed: %v", err)
+	}
+	if got := server.xzverCalls.Load(); got == 0 {
+		t.Fatal("expected XZVER requests but none were made")
+	}
+	if len(nzbFiles) != 1 || len(nzbFiles[0].Files) != 1 {
+		t.Fatalf("expected the needle from the compressed body, got %+v", nzbFiles)
+	}
+}
+
+// TestFetchBlockCompressionCorruptFallback verifies that a broken compressed
+// response disables compression and the next attempt retries uncompressed.
+func TestFetchBlockCompressionCorruptFallback(t *testing.T) {
+	needles := map[int]string{
+		150: "fb-needle [01/01] - \"fb-needle.part01.rar\" yEnc (1/1)",
+	}
+	server := newFakeNNTPServer(t, noiseHandler(needles))
+	server.xzver.Store(true)
+	server.xzverFormat.Store(fakeXZVERCorrupt)
+	pool := testPool(t, server.port())
+	backend := testLocalBackend(t)
+
+	scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "fb-needle", 4, 1, 5, true, nil)
+	nzbFiles, err := scan.run(100, 300)
+	if err != nil {
+		t.Fatalf("corrupt-compression fallback scan failed: %v", err)
+	}
+	if len(nzbFiles) != 1 {
+		t.Fatalf("expected the needle via the uncompressed fallback, got %+v", nzbFiles)
+	}
+	if got := server.xzverCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly one broken XZVER attempt, got %d", got)
+	}
+	if got := server.overRanges.Load(); got != 2 {
+		t.Fatalf("expected one XZVER attempt plus one plain retry, got %d overview requests", got)
+	}
+	if scan.compressOK.Load() {
+		t.Fatal("compression should be disabled after the broken compressed response")
+	}
+}
+
+// TestFetchBlockCompressionReadErrorFallback verifies that a failure while
+// reading compressed data also disables compression for the retry.
+func TestFetchBlockCompressionReadErrorFallback(t *testing.T) {
+	needles := map[int]string{
+		150: "fb-needle [01/01] - \"fb-needle.part01.rar\" yEnc (1/1)",
+	}
+	server := newFakeNNTPServer(t, noiseHandler(needles))
+	server.xzver.Store(true)
+	server.xzverFormat.Store(fakeXZVERTruncatedZlib)
+	pool := testPool(t, server.port())
+	backend := testLocalBackend(t)
+
+	scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "fb-needle", 4, 1, 5, true, nil)
+	nzbFiles, err := scan.run(100, 300)
+	if err != nil {
+		t.Fatalf("read-error fallback scan failed: %v", err)
+	}
+	if len(nzbFiles) != 1 {
+		t.Fatalf("expected the needle via the uncompressed fallback, got %+v", nzbFiles)
+	}
+	if got := server.xzverCalls.Load(); got != 1 {
+		t.Fatalf("expected exactly one truncated XZVER attempt, got %d", got)
+	}
+	if scan.compressOK.Load() {
+		t.Fatal("compression should be disabled after the compressed read error")
+	}
+}
+
 // TestFetchBlockCompressionFallback verifies that a server refusing XZVER
 // makes the scan fall back to plain overview requests, and that the refusal
 // disables compression for all later requests.
@@ -925,32 +1094,44 @@ func TestFetchBlockCompressionFallback(t *testing.T) {
 // single-connection pool - if the compressed reader over-read into the
 // next response, the second request on the reused connection would fail.
 func TestCompressedSequentialBlocksSameConn(t *testing.T) {
-	server := newFakeNNTPServer(t, noiseHandler(nil))
-	server.xzver.Store(true)
-	pool, err := nntpPool.New(&nntpPool.Config{
-		Host:         "127.0.0.1",
-		Port:         server.port(),
-		SSL:          false,
-		User:         "user",
-		Pass:         "pass",
-		MaxConns:     1,
-		ConnWaitTime: 2 * time.Second,
-		IdleTimeout:  5 * time.Second,
-		HealthCheck:  false,
-	}, 0)
-	if err != nil {
-		t.Fatalf("failed to create pool: %v", err)
+	formats := []struct {
+		name   string
+		format fakeXZVERFormat
+	}{
+		{name: "diablo binary zlib", format: fakeXZVERDiablo},
+		{name: "astraweb yenc deflate", format: fakeXZVERAstraweb},
 	}
-	t.Cleanup(pool.Close)
-	backend := testLocalBackend(t)
+	for _, tt := range formats {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newFakeNNTPServer(t, noiseHandler(nil))
+			server.xzver.Store(true)
+			server.xzverFormat.Store(tt.format)
+			pool, err := nntpPool.New(&nntpPool.Config{
+				Host:         "127.0.0.1",
+				Port:         server.port(),
+				SSL:          false,
+				User:         "user",
+				Pass:         "pass",
+				MaxConns:     1,
+				ConnWaitTime: 2 * time.Second,
+				IdleTimeout:  5 * time.Second,
+				HealthCheck:  false,
+			}, 0)
+			if err != nil {
+				t.Fatalf("failed to create pool: %v", err)
+			}
+			t.Cleanup(pool.Close)
+			backend := testLocalBackend(t)
 
-	scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "nothing", 1, 0, 5, true, nil)
-	// two blocks serialised on the single connection
-	if _, err := scan.run(100, 20100); err != nil {
-		t.Fatalf("sequential compressed fetch failed: %v", err)
-	}
-	if got := server.xzverCalls.Load(); got != 2 {
-		t.Fatalf("expected exactly 2 XZVER calls on the reused connection, got %d", got)
+			scan := newCachedScan(context.Background(), pool, testGroup, backend, testServerKey, testGroupKey, 0, "nothing", 1, 0, 5, true, nil)
+			// two blocks serialised on the single connection
+			if _, err := scan.run(100, 20100); err != nil {
+				t.Fatalf("sequential compressed fetch failed: %v", err)
+			}
+			if got := server.xzverCalls.Load(); got != 2 {
+				t.Fatalf("expected exactly 2 XZVER calls on the reused connection, got %d", got)
+			}
+		})
 	}
 }
 

@@ -104,8 +104,8 @@ type cachedScan struct {
 	messagesRead atomic.Uint64
 	bytesRead    atomic.Uint64
 	cachedRead   atomic.Uint64
-	// compressOK reports whether the server accepts XZVER - false once a
-	// compressed request was refused, so later block fetches skip it
+	// compressOK reports whether compressed overview requests are usable -
+	// false once one was refused or failed, so later block fetches skip it
 	compressOK atomic.Bool
 	// matchedLines collects the raw overview lines that produced results -
 	// they are what the result cache stores and replays
@@ -401,21 +401,25 @@ func (ms *cachedScan) fetchBlockOnce(block uint64) error {
 	}
 
 	var reader *bufio.Reader
+	compressed := false
 	if err := ms.callWithTimeout(conn, 3*ms.timeout, func() error {
 		var err error
 		if ms.compressOK.Load() {
 			reader, err = conn.OverviewReaderCompressed(int(fetchFirst), int(fetchLast))
 			if err == nil {
+				compressed = true
 				return nil
 			}
+			// Any compressed-request failure disables compression for this scan.
+			// A clean NNTP refusal leaves the connection synchronized, so plain
+			// OVER can be retried immediately. A stream-level failure may leave
+			// unread response bytes behind; drop that conn via the caller's error
+			// path and let the retry use an uncompressed request on a fresh conn.
+			ms.compressOK.Store(false)
 			var nntpErr nntp.Error
 			if !errors.As(err, &nntpErr) {
-				// stream-level failure (e.g. no zlib data) - the conn may
-				// hold unread bytes, drop it via the caller's error path
 				return err
 			}
-			// the server refused the compressed request - do not ask again
-			ms.compressOK.Store(false)
 		}
 		reader, err = conn.OverviewReader(int(fetchFirst), int(fetchLast))
 		return err
@@ -468,6 +472,9 @@ transfer:
 		case result, ok := <-resultChan:
 			stopTimer()
 			if !ok || result.err != nil {
+				if compressed {
+					ms.compressOK.Store(false)
+				}
 				conn.Close()
 				ms.pool.Put(conn)
 				if !ok {
@@ -482,6 +489,9 @@ transfer:
 			}
 			lines = append(lines, result.line)
 		case <-timer.C:
+			if compressed {
+				ms.compressOK.Store(false)
+			}
 			go ms.releaseChunkConn(conn, resultChan)
 			return fmt.Errorf("overview reader timeout for range %d-%d", fetchFirst, fetchLast)
 		}
