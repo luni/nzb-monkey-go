@@ -31,7 +31,7 @@ func checkForConfig() {
 			exit(1)
 		}
 		defaultConfig := []byte(defaultConfig())
-		if err := os.WriteFile(confFile, defaultConfig, 0644); err != nil {
+		if err := os.WriteFile(confFile, defaultConfig, 0600); err != nil {
 			Log.Error("Error creating configuration file: %s", err.Error())
 			exit(1)
 		} else {

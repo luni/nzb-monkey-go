@@ -283,3 +283,22 @@ func TestDeleteFilesCategoryFolder(t *testing.T) {
 		t.Error("expected nested .nzb in category folder to be deleted")
 	}
 }
+
+// a negative clean_up_max_age must not delete anything - the negative
+// duration would otherwise make every file pass the age threshold
+func TestExecuteCleanupNegativeMaxAge(t *testing.T) {
+	dir := t.TempDir()
+	conf.Execute.Category_folder = false
+	conf.Execute.CleanUpMaxAge = -1
+
+	nzb := filepath.Join(dir, "file.nzb")
+	if err := os.WriteFile(nzb, []byte("x"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	execute_cleanup(dir)
+	if _, err := os.Stat(nzb); err != nil {
+		t.Error("negative clean_up_max_age deleted files - regression")
+	}
+
+	conf.Execute.CleanUpMaxAge = 1
+}

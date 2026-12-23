@@ -147,6 +147,10 @@ func writeFile(path string, fileName string, file string, compress bool, zipFile
 }
 
 func execute_cleanup(path string) {
+	if conf.Execute.CleanUpMaxAge < 0 {
+		Log.Warn("Invalid negative clean_up_max_age - skipping cleanup")
+		return
+	}
 	Log.Info("Cleaning up nzb folder '%s'", path)
 	if files, err := os.ReadDir(path); err == nil {
 		delete_files(files, path, 0)
