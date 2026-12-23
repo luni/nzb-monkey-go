@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"testing"
+	"time"
 
 	parser "github.com/alexflint/go-arg"
 )
@@ -134,6 +135,43 @@ func TestCheckArgumentsDateFormat(t *testing.T) {
 	}
 	if args.IsTimestamp {
 		t.Error("IsTimestamp = true, want false for DD.MM.YYYY input")
+	}
+}
+
+// calendar dates are midnight in the local zone of that date, including
+// when the current zone abbreviation differs because of daylight saving time
+func TestCheckArgumentsDateUsesLocalDateZone(t *testing.T) {
+	location, err := time.LoadLocation("Europe/Berlin")
+	if err != nil {
+		t.Skipf("time zone database unavailable: %v", err)
+	}
+	oldLocal := time.Local
+	time.Local = location
+	defer func() { time.Local = oldLocal }()
+
+	resetArgs(Args{Header: "h", Date: "01.07.2024"})
+	checkArguments()
+
+	want := time.Date(2024, 7, 1, 0, 0, 0, 0, location).Unix()
+	if args.UnixDate != want {
+		t.Fatalf("UnixDate = %d, want local midnight %d (%s)", args.UnixDate, want, time.Unix(args.UnixDate, 0).In(location))
+	}
+}
+
+func TestParseNzblnkRejectsWrongScheme(t *testing.T) {
+	for _, raw := range []string{
+		"https://example.invalid/?h=abc",
+		"--config=/tmp/config?h=abc",
+		"not-a-uri?h=abc",
+	} {
+		if _, err := parseNzblnk(raw); err == nil {
+			t.Errorf("parseNzblnk(%q) succeeded, want scheme error", raw)
+		}
+	}
+	for _, raw := range []string{"nzblnk:?h=abc", "nzblnk://?h=abc"} {
+		if _, err := parseNzblnk(raw); err != nil {
+			t.Errorf("parseNzblnk(%q) failed: %v", raw, err)
+		}
 	}
 }
 

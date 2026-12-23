@@ -132,8 +132,7 @@ func checkArguments() {
 		var parseError error
 		if match := dateRegexDate.FindStringIndex(args.Date); match != nil {
 			var date time.Time
-			zone, _ := time.Now().Zone()
-			if date, parseError = time.Parse("02.01.2006 MST", fmt.Sprintf("%s %s", args.Date, zone)); parseError == nil {
+			if date, parseError = time.ParseInLocation("02.01.2006", args.Date, time.Local); parseError == nil {
 				args.UnixDate = date.Unix()
 			}
 		} else if match := dateRegexTimestamp.FindStringIndex(args.Date); match != nil {
@@ -186,6 +185,9 @@ func parseNzblnk(raw string) (*parsedNzblnk, error) {
 	nzblnk, err := url.Parse(raw)
 	if err != nil {
 		return nil, err
+	}
+	if !strings.EqualFold(nzblnk.Scheme, "nzblnk") {
+		return nil, fmt.Errorf("invalid NZBLNK scheme %q", nzblnk.Scheme)
 	}
 	query, err := url.ParseQuery(nzblnk.RawQuery)
 	if err != nil {
