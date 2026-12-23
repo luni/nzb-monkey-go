@@ -257,3 +257,27 @@ func TestCheckForConfigExists(t *testing.T) {
 	confFile = writeConfig(t, validConfig)
 	checkForConfig() // must not exit or prompt
 }
+
+// a NEWZNAB name colliding with a builtin engine must not replace or later
+// delete that builtin engine
+func TestLoadConfigNewznabBuiltinCollision(t *testing.T) {
+	confPath = writeConfig(t, `
+[GENERAL]
+target = "EXECUTE"
+
+[SEARCHENGINES]
+directsearch = 1
+
+[NEWZNAB]
+directsearch = "indexer.example.org,KEY-ABC"
+`)
+	loadConfig()
+
+	engine, ok := searchEngines["directsearch"]
+	if !ok {
+		t.Fatal("builtin directsearch engine missing after NEWZNAB collision")
+	}
+	if engine.name != "NZB direct search" || engine.apikey != "" {
+		t.Fatalf("builtin directsearch was replaced by NEWZNAB entry: %+v", engine)
+	}
+}

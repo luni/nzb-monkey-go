@@ -266,6 +266,10 @@ func loadConfig() {
 					Log.Warn("Invalid newznab definition for '%s' - expected 'host,apikey'", key.Name())
 					continue
 				}
+				if _, exists := searchEngines[key.Name()]; exists {
+					Log.Warn("Ignoring newznab definition '%s' because it conflicts with a builtin searchengine", key.Name())
+					continue
+				}
 				if !strings.Contains(host, "://") {
 					host = "https://" + host
 				}

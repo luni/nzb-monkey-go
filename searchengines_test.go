@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 )
@@ -318,5 +319,28 @@ func TestNewznabSearchKeyRedaction(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "SECRETKEY") {
 		t.Errorf("apikey leaked into error message: %s", err.Error())
+	}
+}
+
+// keys containing characters that are escaped in URLs must be redacted in
+// both their raw and percent-encoded forms
+func TestNewznabSearchEscapedKeyRedaction(t *testing.T) {
+	args = struct{ Args }{Args: Args{Header: "test"}}
+	apikey := "SEC+RET/KEY"
+	escaped := url.QueryEscape(apikey)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `<?xml version="1.0"?><rss version="2.0"><channel>
+			<item><link>http://127.0.0.1:1/get?apikey=%s</link></item>
+		</channel></rss>`, escaped)
+	}))
+	defer srv.Close()
+
+	engine := SearchEngine{name: "t", search: newznabSearch, apikey: apikey, searchURL: srv.URL + "/api?q=%s&apikey=" + escaped}
+	err := engine.search(engine, engine.name)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if strings.Contains(err.Error(), apikey) || strings.Contains(err.Error(), escaped) {
+		t.Errorf("apikey leaked into error message in raw or escaped form: %s", err.Error())
 	}
 }
