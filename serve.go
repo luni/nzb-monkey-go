@@ -426,8 +426,17 @@ func serveWorker(s *serveState) {
 
 // jobUsesDirectsearch reports whether the job can end up on the NNTP direct
 // search (directsearch enabled and the nzblnk carries groups + date).
+// Enablement is decided by the configured engine list - the searchEngines
+// map itself always contains directsearch as a builtin.
 func jobUsesDirectsearch(nzblnk string) bool {
-	if _, ok := searchEngines["directsearch"]; !ok {
+	enabled := false
+	for _, name := range conf.Searchengines {
+		if name == "directsearch" {
+			enabled = true
+			break
+		}
+	}
+	if !enabled {
 		return false
 	}
 	link, err := parseNzblnk(nzblnk)

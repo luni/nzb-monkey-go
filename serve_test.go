@@ -698,17 +698,19 @@ func TestServeHandlers(t *testing.T) {
 }
 
 func TestJobUsesDirectsearch(t *testing.T) {
-	old := searchEngines
-	t.Cleanup(func() { searchEngines = old })
+	oldEngines := conf.Searchengines
+	t.Cleanup(func() { conf.Searchengines = oldEngines })
 
-	searchEngines["directsearch"] = SearchEngine{}
+	conf.Searchengines = []string{"binsearch", "directsearch"}
 	if !jobUsesDirectsearch("nzblnk://?h=abc&g=a.b.test&d=1700000000") {
 		t.Fatal("expected directsearch detection for groups+date nzblnk")
 	}
 	if jobUsesDirectsearch("nzblnk://?h=abc") {
 		t.Fatal("false positive for nzblnk without groups/date")
 	}
-	delete(searchEngines, "directsearch")
+	// the builtin is always present in the searchEngines map - enablement must
+	// come from the configured engine list, not the map
+	conf.Searchengines = []string{"binsearch"}
 	if jobUsesDirectsearch("nzblnk://?h=abc&g=a.b.test&d=1700000000") {
 		t.Fatal("directsearch detected while engine disabled")
 	}
