@@ -177,6 +177,7 @@ func directSearchOnServer(server *UsenetServer, name string) error {
 	// initialize direct search
 	directSearchCtx, directSearchCtxCancel := context.WithCancel(context.Background())
 	defer directSearchCtxCancel()
+	logPoolUsage(directSearchCtx, pool)
 	var err error
 	directSearch, err = nntpDirectSearch.New(pool, directSearchCtx)
 	if err != nil {
