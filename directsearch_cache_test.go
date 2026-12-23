@@ -1298,3 +1298,38 @@ func TestGetConnCancelReclaimsLateConnection(t *testing.T) {
 		t.Fatal("late connection was not returned to the pool after cancel")
 	}
 }
+
+// scanGzLines must reject objects that cannot have come from a real scan:
+// more lines than a block has article numbers, or an oversized decompressed
+// payload - otherwise replaying them could exhaust memory
+func TestScanGzLinesRejectsOversizedObjects(t *testing.T) {
+	scan := newCachedScan(context.Background(), nil, testGroup, nil, "", "", 0, "needle", 0, 0, 0, false, nil)
+
+	gzipData := func(lines int, lineLen int) []byte {
+		var buf bytes.Buffer
+		gz := gzip.NewWriter(&buf)
+		line := strings.Repeat("x", lineLen) + "\n"
+		for i := 0; i < lines; i++ {
+			gz.Write([]byte(line))
+		}
+		gz.Close()
+		return buf.Bytes()
+	}
+
+	// too many lines: cacheBlockSize + 1 short lines
+	if _, err := scan.scanGzLines(bytes.NewReader(gzipData(int(cacheBlockSize)+1, 10))); err == nil {
+		t.Fatal("expected line-count overflow to be rejected")
+	}
+
+	// exactly cacheBlockSize short lines is valid
+	if lines, err := scan.scanGzLines(bytes.NewReader(gzipData(int(cacheBlockSize), 10))); err != nil {
+		t.Fatalf("valid full block rejected: %v", err)
+	} else if len(lines) != int(cacheBlockSize) {
+		t.Fatalf("expected %d lines, got %d", cacheBlockSize, len(lines))
+	}
+
+	// too many bytes: few lines but huge ones (line cap is 1 MiB, so use 900 KiB lines)
+	if _, err := scan.scanGzLines(bytes.NewReader(gzipData(100, 900*1024))); err == nil {
+		t.Fatal("expected byte-size overflow to be rejected")
+	}
+}

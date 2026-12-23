@@ -273,9 +273,19 @@ func (ms *cachedScan) scanGzLines(r io.Reader) ([]string, error) {
 	defer gz.Close()
 	scanner := bufio.NewScanner(gz)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	// a valid block object holds at most one overview line per article of the
+	// fixed block range and a few megabytes in total. Objects beyond these
+	// bounds cannot have come from a real scan - without the caps a corrupt or
+	// malicious object could expand to unbounded memory during replay.
 	var lines []string
+	var total int
 	for scanner.Scan() {
-		lines = append(lines, scanner.Text())
+		line := scanner.Text()
+		total += len(line)
+		if len(lines) >= int(cacheBlockSize) || total > 64*1024*1024 {
+			return nil, fmt.Errorf("cache object exceeds the maximum block content size")
+		}
+		lines = append(lines, line)
 		ms.activity.Add(1)
 	}
 	if err := scanner.Err(); err != nil {
