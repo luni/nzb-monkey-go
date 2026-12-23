@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -121,5 +122,42 @@ func TestSabnzbdPushError(t *testing.T) {
 
 	if err := sabnzbd_push("<nzb/>", ""); err == nil {
 		t.Error("expected error, got nil")
+	}
+}
+
+// errors of a failed request must not leak the API key into logs - net/http
+// errors embed the full URL with the key in the query string
+func TestRequestRedactsApikey(t *testing.T) {
+	// an unreachable target: connection refused carries the URL in the error
+	conf.Sabnzbd = SABnzbd{
+		Host:    "127.0.0.1",
+		Port:    1,
+		Timeout: 5,
+		Nzbkey:  "TOPSECRET+KEY/1",
+	}
+	query := make(url.Values)
+	query.Add("apikey", conf.Sabnzbd.Nzbkey)
+	_, err := request(conf.Sabnzbd, "GET", "api", nil, query, nil, "")
+	if err == nil {
+		t.Fatal("expected connection error, got nil")
+	}
+	if strings.Contains(err.Error(), conf.Sabnzbd.Nzbkey) || strings.Contains(err.Error(), url.QueryEscape(conf.Sabnzbd.Nzbkey)) {
+		t.Fatalf("apikey leaked into error in raw or escaped form: %s", err.Error())
+	}
+	if !strings.Contains(err.Error(), "***") {
+		t.Fatalf("redaction marker missing in error: %s", err.Error())
+	}
+}
+
+// the SABnzbd API helper used by the serve coordinator must redact as well
+func TestSabnzbdApiGetRedactsApikey(t *testing.T) {
+	query := make(url.Values)
+	query.Add("apikey", "ANOTHER/SECRET")
+	_, err := sabnzbdApiGet("http://127.0.0.1:1", query)
+	if err == nil {
+		t.Fatal("expected connection error, got nil")
+	}
+	if strings.Contains(err.Error(), "ANOTHER/SECRET") || strings.Contains(err.Error(), url.QueryEscape("ANOTHER/SECRET")) {
+		t.Fatalf("apikey leaked into API helper error: %s", err.Error())
 	}
 }

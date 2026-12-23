@@ -126,20 +126,6 @@ func htmlSearch(engine SearchEngine, name string) error {
 	return nil
 }
 
-// redactAPIKey removes both the raw and URL-escaped forms of an API key
-// from an error message. net/url errors contain the escaped form used in the
-// request URL, while application-level errors can contain the raw value.
-func redactAPIKey(text, apikey string) string {
-	if apikey == "" {
-		return text
-	}
-	text = strings.ReplaceAll(text, apikey, "***")
-	if escaped := url.QueryEscape(apikey); escaped != apikey {
-		text = strings.ReplaceAll(text, escaped, "***")
-	}
-	return text
-}
-
 // search function for indexers implementing the standard Newznab API:
 // GET {host}/api?t=search&q={query}&apikey={key} returns an RSS feed whose
 // first <item><link> is the NZB download URL; failures return a bare
@@ -149,7 +135,7 @@ func newznabSearch(engine SearchEngine, name string) error {
 	body, err := loadURL(fmt.Sprintf(engine.searchURL, url.QueryEscape(searchString)))
 	if err != nil {
 		// the URL contains the apikey - redact it from error messages
-		return fmt.Errorf("error calling search URL: %s", redactAPIKey(err.Error(), engine.apikey))
+		return fmt.Errorf("error calling search URL: %s", redactSecrets(err.Error(), engine.apikey))
 	}
 
 	// check for a newznab error response first
@@ -179,7 +165,7 @@ func newznabSearch(engine SearchEngine, name string) error {
 	body, err = loadURL(rss.Items[0].Link)
 	if err != nil {
 		// the URL may contain the apikey - redact it from error messages
-		return fmt.Errorf("error calling download URL: %s", redactAPIKey(err.Error(), engine.apikey))
+		return fmt.Errorf("error calling download URL: %s", redactSecrets(err.Error(), engine.apikey))
 	}
 	nzb, err := nzbparser.ParseString(body)
 	if err != nil {

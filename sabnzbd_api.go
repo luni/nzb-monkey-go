@@ -18,7 +18,7 @@ func sabnzbdApiGet(baseURL string, query url.Values) (map[string]any, error) {
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Get(u)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%s", redactSecrets(err.Error(), query.Get("apikey")))
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
