@@ -429,6 +429,64 @@ func TestServeJobCancel(t *testing.T) {
 	waitJobStatus(t, s, job.ID, "canceled")
 }
 
+func TestServeJobLogTailTrim(t *testing.T) {
+	job := &serveJob{}
+	chunk := strings.Repeat("a", 10) + strings.Repeat("b", serveMaxLogBytes)
+	job.appendLog([]byte(chunk))
+	if len(job.logTail) != serveMaxLogBytes {
+		t.Fatalf("log tail length = %d, want %d", len(job.logTail), serveMaxLogBytes)
+	}
+	if job.logTail[0] != 'b' {
+		t.Fatal("oversized chunk was not trimmed to its newest bytes")
+	}
+
+	job.appendLog([]byte("0123456789"))
+	if len(job.logTail) != serveMaxLogBytes {
+		t.Fatalf("log tail length after append = %d, want %d", len(job.logTail), serveMaxLogBytes)
+	}
+	if got := string(job.logTail[len(job.logTail)-10:]); got != "0123456789" {
+		t.Fatalf("log tail ending = %q, want newest append", got)
+	}
+}
+
+func TestServeCancelQueuedJobDoesNotExecute(t *testing.T) {
+	started := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var ranSecond atomic.Bool
+	s := testServeState(t, func(ctx context.Context, nzblnk string, log func([]byte)) error {
+		if strings.Contains(nzblnk, "first") {
+			close(started)
+			<-releaseFirst
+			return nil
+		}
+		if strings.Contains(nzblnk, "second") {
+			ranSecond.Store(true)
+		}
+		return nil
+	})
+	go serveWorker(s)
+
+	first := s.jobs.add("nzblnk://?h=first")
+	second := s.jobs.add("nzblnk://?h=second")
+	s.workQueue <- first
+	s.workQueue <- second
+	<-started
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/jobs/"+fmt.Sprint(second.ID), nil)
+	req.SetPathValue("id", fmt.Sprint(second.ID))
+	rec := httptest.NewRecorder()
+	s.handleCancelJob(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cancel returned %d", rec.Code)
+	}
+	close(releaseFirst)
+
+	waitJobStatus(t, s, second.ID, "canceled")
+	if ranSecond.Load() {
+		t.Fatal("canceled queued job executed when the worker reached it")
+	}
+}
+
 func TestServeJobQueueSerialization(t *testing.T) {
 	var running atomic.Int32
 	var maxConcurrent atomic.Int32

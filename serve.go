@@ -118,14 +118,10 @@ func (s *jobStore) list() []*serveJob {
 
 func (j *serveJob) appendLog(p []byte) {
 	// caller holds jobStore lock via logWriter wrapper
-	if len(j.logTail)+len(p) > serveMaxLogBytes {
-		j.logTail = append(j.logTail[len(p):], p...)
-		if len(j.logTail) > serveMaxLogBytes {
-			j.logTail = j.logTail[len(j.logTail)-serveMaxLogBytes:]
-		}
-		return
-	}
 	j.logTail = append(j.logTail, p...)
+	if len(j.logTail) > serveMaxLogBytes {
+		j.logTail = append([]byte(nil), j.logTail[len(j.logTail)-serveMaxLogBytes:]...)
+	}
 }
 
 type sessionStore struct {
@@ -442,15 +438,22 @@ func jobUsesDirectsearch(nzblnk string) bool {
 }
 
 func runServeJob(s *serveState, job *serveJob) {
-	s.jobs.mu.Lock()
-	job.Status = "running"
-	s.jobs.mu.Unlock()
-
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	// Install the cancel function and mark the job running atomically.
+	// Otherwise a cancel request can arrive after the state change but
+	// before job.cancel is set, or a queued job can be canceled and still
+	// execute when the worker reaches it.
 	s.jobs.mu.Lock()
+	if job.Status == "canceled" {
+		s.jobs.mu.Unlock()
+		s.finishJob(job, "canceled", "")
+		return
+	}
+	job.Status = "running"
 	job.cancel = cancel
 	s.jobs.mu.Unlock()
-	defer cancel()
 
 	var release func()
 	if conf.Serve.SabnzbdPause && s.sabAvailable && jobUsesDirectsearch(job.Nzblnk) {
