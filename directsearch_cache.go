@@ -517,28 +517,35 @@ func (ms *cachedScan) getConn() (*nntpPool.NNTPConn, error) {
 		conn *nntpPool.NNTPConn
 		err  error
 	}
-	// unbuffered on purpose: the send below only proceeds while the caller
-	// is still waiting - after a timeout the default branch returns the
-	// connection to the pool instead of leaking it into an unread channel
-	resultChan := make(chan getResult)
+	// buffered so the result is always delivered into the channel: with an
+	// unbuffered channel a fast pool answer could arrive before the caller
+	// reached its own select, hit the default branch and go back to the pool
+	// while the caller stalled for the full acquire timeout
+	resultChan := make(chan getResult, 1)
 	go func() {
 		conn, err := ms.pool.Get(context.WithoutCancel(ms.ctx))
-		select {
-		case resultChan <- getResult{conn: conn, err: err}:
-		default:
-			if conn != nil && err == nil {
-				ms.pool.Put(conn)
-			}
-		}
+		resultChan <- getResult{conn: conn, err: err}
 	}()
+	// when the caller stops waiting, the delivery happens anyway once the
+	// pool answers - the reaper returns that connection to the pool. It runs
+	// in its own goroutine because the pool may never answer at all.
+	reclaim := func() {
+		go func() {
+			if result := <-resultChan; result.conn != nil {
+				ms.pool.Put(result.conn)
+			}
+		}()
+	}
 	timer := time.NewTimer(ms.acquireTimeout)
 	defer timer.Stop()
 	select {
 	case result := <-resultChan:
 		return result.conn, result.err
 	case <-ms.ctx.Done():
+		reclaim()
 		return nil, ms.ctx.Err()
 	case <-timer.C:
+		reclaim()
 		return nil, fmt.Errorf("timeout waiting for a pooled connection")
 	}
 }

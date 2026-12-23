@@ -1185,3 +1185,116 @@ func TestResultCacheHitAndMiss(t *testing.T) {
 		t.Fatal("unrelated search must not hit the result cache")
 	}
 }
+
+// fakeAcquirePool implements nntpPool.ConnectionPool with test-controlled
+// Get behavior: it either hands out shared fake connections immediately or
+// blocks until the test releases one.
+type fakeAcquirePool struct {
+	block    chan struct{}
+	release  chan *nntpPool.NNTPConn
+	puts     chan *nntpPool.NNTPConn
+	getCalls atomic.Int64
+}
+
+func newFakeAcquirePool() *fakeAcquirePool {
+	return &fakeAcquirePool{
+		block:   make(chan struct{}),
+		release: make(chan *nntpPool.NNTPConn, 16),
+		puts:    make(chan *nntpPool.NNTPConn, 16),
+	}
+}
+
+func (p *fakeAcquirePool) Conns() (uint32, uint32) { return 0, 1 }
+func (p *fakeAcquirePool) MaxConns() uint32        { return 1 }
+func (p *fakeAcquirePool) Close()                  {}
+
+func (p *fakeAcquirePool) Get(ctx context.Context) (*nntpPool.NNTPConn, error) {
+	p.getCalls.Add(1)
+	select {
+	case <-p.block:
+		// a zero-value NNTPConn is enough - getConn never uses it
+		return &nntpPool.NNTPConn{}, nil
+	default:
+	}
+	select {
+	case conn := <-p.release:
+		return conn, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (p *fakeAcquirePool) Put(conn *nntpPool.NNTPConn) {
+	p.puts <- conn
+}
+
+// getConn must deliver fast pool answers instead of dropping them. With the
+// old unbuffered delivery channel a fast pool.Get could win against the
+// caller reaching its select, hit the default branch and go back to the
+// pool - the caller then stalled for the full acquire timeout even though a
+// connection was available.
+func TestGetConnFastAcquireIsDelivered(t *testing.T) {
+	pool := newFakeAcquirePool()
+	close(pool.block) // every Get succeeds immediately
+	scan := newCachedScan(context.Background(), pool, testGroup, nil, testServerKey, testGroupKey, 0, "needle", 4, 0, 5, false, nil)
+	scan.acquireTimeout = 200 * time.Millisecond
+
+	for i := 0; i < 2000; i++ {
+		conn, err := scan.getConn()
+		if err != nil {
+			t.Fatalf("iteration %d: fast acquire failed: %v", i, err)
+		}
+		if conn == nil {
+			t.Fatalf("iteration %d: fast acquire returned no connection", i)
+		}
+	}
+}
+
+// when getConn times out but the abandoned pool.Get later delivers a
+// connection, it must go back to the pool rather than leak
+func TestGetConnTimeoutReclaimsLateConnection(t *testing.T) {
+	pool := newFakeAcquirePool() // Get blocks: block channel never closes
+	scan := newCachedScan(context.Background(), pool, testGroup, nil, testServerKey, testGroupKey, 0, "needle", 4, 0, 5, false, nil)
+	scan.acquireTimeout = 100 * time.Millisecond
+
+	start := time.Now()
+	if _, err := scan.getConn(); err == nil {
+		t.Fatal("expected acquire timeout error, got nil")
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("acquire timeout was not bounded: %v", elapsed)
+	}
+
+	// the abandoned Get eventually delivers - the reaper must Put it back
+	pool.release <- &nntpPool.NNTPConn{}
+	select {
+	case <-pool.puts:
+	case <-time.After(5 * time.Second):
+		t.Fatal("late connection was not returned to the pool")
+	}
+}
+
+// canceling the scan context while waiting must also reclaim a late answer
+func TestGetConnCancelReclaimsLateConnection(t *testing.T) {
+	pool := newFakeAcquirePool()
+	ctx, cancel := context.WithCancel(context.Background())
+	scan := newCachedScan(ctx, pool, testGroup, nil, testServerKey, testGroupKey, 0, "needle", 4, 0, 5, false, nil)
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := scan.getConn()
+		done <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+	cancel()
+	if err := <-done; err == nil {
+		t.Fatal("expected cancellation error, got nil")
+	}
+
+	pool.release <- &nntpPool.NNTPConn{}
+	select {
+	case <-pool.puts:
+	case <-time.After(5 * time.Second):
+		t.Fatal("late connection was not returned to the pool after cancel")
+	}
+}
