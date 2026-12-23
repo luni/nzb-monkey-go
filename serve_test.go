@@ -535,7 +535,7 @@ func TestServePauseCoordinatorOrdering(t *testing.T) {
 	})
 	conf.Serve.SabnzbdPause = true
 	s.sabAvailable = true
-	searchEngines["directsearch"] = SearchEngine{} // ensure directsearch appears enabled
+	conf.Searchengines = []string{"directsearch"}
 
 	newServeCoordinator = func() sabCoordinator {
 		return &testCoordinator{events: &events, mu: &mu}
@@ -582,7 +582,7 @@ func TestServeNoPauseForNonDirectsearch(t *testing.T) {
 	})
 	conf.Serve.SabnzbdPause = true
 	s.sabAvailable = true
-	delete(searchEngines, "directsearch") // directsearch disabled
+	conf.Searchengines = []string{"binsearch"} // directsearch not enabled
 
 	newServeCoordinator = func() sabCoordinator {
 		acquired.Store(true)
@@ -590,7 +590,8 @@ func TestServeNoPauseForNonDirectsearch(t *testing.T) {
 	}
 	go serveWorker(s)
 
-	job := s.jobs.add("nzblnk://?h=abc")
+	// groups+date nzblnk would use directsearch if it were enabled
+	job := s.jobs.add("nzblnk://?h=abc&g=a.b.test&d=1700000000")
 	s.workQueue <- job
 	waitJobStatus(t, s, job.ID, "done")
 	if acquired.Load() {

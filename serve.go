@@ -215,7 +215,12 @@ func serve() {
 		exit(1)
 	}
 	Log.Info("Serving nzblnk web interface on http://%s/", conf.Serve.Listen)
-	if err := http.Serve(ln, state.routes()); err != nil {
+	server := &http.Server{
+		Handler:           state.routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+	if err := server.Serve(ln); err != nil {
 		Log.Error("HTTP server stopped: %v", err)
 		exit(1)
 	}
@@ -288,7 +293,7 @@ func (s *serveState) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid request"})
 		return
 	}
@@ -315,7 +320,7 @@ func (s *serveState) handleSubmitJob(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Nzblnk string `json:"nzblnk"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Nzblnk) == "" {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil || strings.TrimSpace(req.Nzblnk) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "nzblnk required"})
 		return
 	}
