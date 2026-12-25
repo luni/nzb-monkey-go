@@ -261,7 +261,9 @@ func TestCheckForConfigExists(t *testing.T) {
 // a NEWZNAB name colliding with a builtin engine must not replace or later
 // delete that builtin engine
 func TestLoadConfigNewznabBuiltinCollision(t *testing.T) {
-	confPath = writeConfig(t, `
+	originalConfFile := confFile
+	t.Cleanup(func() { confFile = originalConfFile })
+	confFile = writeConfig(t, `
 [GENERAL]
 target = "EXECUTE"
 
