@@ -1,6 +1,6 @@
 ## Change log
 
-#### Unreleased
+#### v0.4.1
 
 - directsearch: fix: better handling of overview timeouts and cancellation
 - general: update dependencies and Go version to 1.26.0
