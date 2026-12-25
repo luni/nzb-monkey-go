@@ -212,8 +212,9 @@ func TestExecutePushInvalidCharsTitle(t *testing.T) {
 	}
 }
 
-// cleanup must delete old .nzb AND .zip files but keep recent ones and
-// other file types (regression test: .zip files were never cleaned)
+// cleanup must delete old .nzb files but keep recent ones and other
+// file types; .zip files are only deleted when save_as_zip is active,
+// since otherwise they cannot come from this program
 func TestDeleteFiles(t *testing.T) {
 	dir := t.TempDir()
 	conf.Execute.Category_folder = false
@@ -236,7 +237,21 @@ func TestDeleteFiles(t *testing.T) {
 	oldTxt := mkFile("old.txt", old)
 	newNzb := mkFile("new.nzb", time.Now())
 
+	// with save_as_zip inactive the zip must survive - it cannot come
+	// from this program and may be an unrelated user file
+	conf.Execute.SaveAsZip = false
 	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delete_files(entries, dir, 0)
+	if _, err := os.Stat(oldZip); err != nil {
+		t.Errorf("expected old.zip to be kept with save_as_zip inactive: %v", err)
+	}
+
+	// with save_as_zip active old zips are program output and must be cleaned
+	conf.Execute.SaveAsZip = true
+	entries, err = os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
 	}

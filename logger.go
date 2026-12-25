@@ -149,7 +149,7 @@ func initLogger(file string) {
 		color.Unset()
 		exit(1)
 	}
-	if loggerFile, err = os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644); err == nil {
+	if loggerFile, err = os.OpenFile(file, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600); err == nil {
 		writer := &fileWriter{f: loggerFile}
 		logWriterMu.Lock()
 		closeWriter := logClosed
