@@ -17,6 +17,7 @@ NZB Monkey Go also includes the functionality of the [NZBSearcher](https://githu
 - Verifies NZB completeness (missing files/segments) and picks the best result
 - Sends the NZB to SABnzbd, NZBGet or Synology DownloadStation - or just saves it to disk
 - Optional web service mode (`--serve`) with browser UI and JSON API
+- Optional Violentmonkey userscript for sending NZBLNKs to the web service via right-click
 
 ## Quick start
 

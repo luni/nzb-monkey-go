@@ -6,6 +6,7 @@
 - general: update dependencies and Go version to 1.26.0
 - service: new `--serve` web service mode with embedded single-page UI and JSON API (SERVE config section): accepts NZBLNK URIs and runs each job as a subprocess through the regular pipeline
 - service: SABnzbd integration - the SABnzbd queue is paused while a directsearch job runs (sabnzbd_pause) and the resulting NZB is pushed via the SABnzbd API; authentication reuses the SABnzbd web UI login when available, with an optional static token (sabnzbd_auth, token)
+- browser: Violentmonkey userscript for sending NZBLNK links or selected NZBLNK text directly to the web service via a right-click menu, with configurable service URL/access token and manual completion of missing group/date parameters
 - config: sabnzbd.ini import (`ini`, `use_server_credentials` in section SABNZBD): credentials of all enabled usenet servers (in priority order) and the SABnzbd API settings fill unset configuration fields
 - directsearch: multi-server fallback - when several servers are configured (e.g. all enabled servers imported from sabnzbd.ini), a miss or failure on one server retries the search on the next; each server keeps its own connection limit and cache namespace
 - deploy: generic systemd unit template with JoinsNamespaceOf support so the service can run in the same network namespace as SABnzbd

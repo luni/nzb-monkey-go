@@ -49,6 +49,40 @@ watch the job's live log. It adapts to the configured auth flow (login form when
 required) and uses relative API paths, so it also works behind a path-prefix reverse
 proxy.
 
+## Browser integration with Violentmonkey
+
+`userscripts/nzb-monkey-go-web.user.js` is a Violentmonkey userscript for sending
+NZBLNKs from any web page directly to this service. Right-click an NZBLNK link (or select
+NZBLNK text and right-click it) and choose **Send to nzb-monkey-go** in the small custom
+menu. The same action is also available as **Send last right-clicked NZBLNK** in
+Violentmonkey's own script menu.
+
+Violentmonkey userscripts cannot extend the browser's native context menu, so the script
+shows its own compact menu next to the clicked link instead. Hold Shift while right-clicking
+to bypass the userscript and open the browser's normal context menu.
+
+Installation:
+
+1. Install the Violentmonkey browser extension.
+2. Open [`../userscripts/nzb-monkey-go-web.user.js`](../userscripts/nzb-monkey-go-web.user.js)
+   and install it as a userscript, or copy its contents into a new Violentmonkey script.
+3. Start `nzb-monkey-go --serve`.
+4. If the service does not use the default `http://127.0.0.1:8085` address, use the
+   script menu command **Configure server URL**. For a service behind a path-prefix reverse
+   proxy, enter the external base URL including that prefix.
+5. If `[SERVE] token` is configured, use **Set or clear access token** and enter the same
+   token. The token is stored in Violentmonkey's script storage. When SABnzbd login
+   delegation is active, configuring a static token is the simplest credential for the
+   userscript.
+
+When the NZBLNK does not contain a group (`g`) or date (`d`), choosing send first opens a
+small completion form. Enter one or more comma/space-separated groups and the date as
+`DD.MM.YYYY` or as a 10-digit Unix timestamp. Empty fields leave the link unchanged, so the
+job can still be sent for indexer-only searches.
+
+NZBLNKs often contain passwords. Prefer loopback or HTTPS for the service URL and configure
+a static token when the service is reachable beyond loopback.
+
 ## JSON API
 
 All endpoints except `/api/healthz`, `/api/login` and `/api/authz` require
