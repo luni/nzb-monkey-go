@@ -102,18 +102,11 @@ jobs:
           gh release upload "${{ inputs.tag }}" "${files[@]}" --clobber --repo "${{ github.repository }}"
 
   build-macos-app:
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      matrix:
-        include:
-          - name: macOS-amd64
-            arch: amd64
-            runner: macos-15-intel
-          - name: macOS-arm64
-            arch: arm64
-            # The arm64 runners are often not handed out in time. Packaging is
-            # architecture-independent; the Go compiler and clang still target arm64.
-            runner: macos-15-intel
+    # Build both packages in one Intel macOS job. GitHub often withholds the
+    # arm64 runners, and even a second Intel runner can sit in the queue while
+    # the first one is released. Packaging is architecture-independent; the Go
+    # compiler and clang still target the selected macOS architecture.
+    runs-on: macos-15-intel
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -136,20 +129,22 @@ jobs:
           fi
           echo "REF_NAME=${ref_name}" >> "$GITHUB_ENV"
 
-      - name: Build macOS app for ${{ matrix.name }}
+      - name: Build macOS apps
         run: |
-          mkdir -p "builds/${{ matrix.name }}"
-          GOARCH=${{ matrix.arch }} GOOS=darwin go build \
-            -ldflags="-s -w -X main.appVersion=${{ env.REF_NAME }}" \
-            -o "builds/${{ matrix.name }}/nzb-monkey-go"
-          scripts/package_macos_app.sh \
-            "builds/${{ matrix.name }}/nzb-monkey-go" \
-            "${{ env.REF_NAME }}" \
-            "${{ matrix.arch }}" \
-            "builds/${{ matrix.name }}"
-          ditto -c -k --keepParent \
-            "builds/${{ matrix.name }}/NZBMonkeyGo.app" \
-            "nzb-monkey-go_${{ env.REF_NAME }}-darwin-${{ matrix.arch }}.app.zip"
+          for arch in amd64 arm64; do
+            mkdir -p "builds/macos-${arch}"
+            GOARCH=${arch} GOOS=darwin go build \
+              -ldflags="-s -w -X main.appVersion=${{ env.REF_NAME }}" \
+              -o "builds/macos-${arch}/nzb-monkey-go"
+            scripts/package_macos_app.sh \
+              "builds/macos-${arch}/nzb-monkey-go" \
+              "${{ env.REF_NAME }}" \
+              "${arch}" \
+              "builds/macos-${arch}"
+            ditto -c -k --keepParent \
+              "builds/macos-${arch}/NZBMonkeyGo.app" \
+              "nzb-monkey-go_${{ env.REF_NAME }}-darwin-${arch}.app.zip"
+          done
 
       - name: Upload Release Asset
         if: github.event_name == 'release'
