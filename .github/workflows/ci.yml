@@ -34,13 +34,29 @@ jobs:
       - name: Test
         run: go test -race ./...
 
-      # thirdparty/nntp is a nested module and is not covered by ./... from the root
+      # thirdparty libraries are nested modules and are not covered by ./... from the root
       - name: Vet vendored nntp
         working-directory: thirdparty/nntp
         run: go vet ./...
 
       - name: Test vendored nntp
         working-directory: thirdparty/nntp
+        run: go test -race ./...
+
+      - name: Vet vendored nntpPool
+        working-directory: thirdparty/nntpPool
+        run: go vet ./...
+
+      - name: Test vendored nntpPool
+        working-directory: thirdparty/nntpPool
+        run: go test -race ./...
+
+      - name: Vet vendored nntpDirectSearch
+        working-directory: thirdparty/nntpDirectSearch
+        run: go vet ./...
+
+      - name: Test vendored nntpDirectSearch
+        working-directory: thirdparty/nntpDirectSearch
         run: go test -race ./...
 
   build:
