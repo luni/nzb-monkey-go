@@ -55,6 +55,7 @@ func initNntpPool(server *UsenetServer) error {
 		HealthCheck:           true,
 		MaxConnErrors:         3,
 		MaxTooManyConnsErrors: 0,
+		Compression:           conf.Directsearch.FastScan && conf.Directsearch.Compression,
 	}, 0)
 	if err != nil {
 		return err

@@ -197,19 +197,11 @@ func directSearchOnServer(server *UsenetServer, name string) error {
 	}
 
 	// start debug log listener
-	go func() {
-		for {
-			select {
-			case <-directSearchCtx.Done():
-				return
-			case debugLog, ok := <-directSearch.Log:
-				if !ok {
-					return
-				}
-				Log.Debug("NNTPDirectSearch: %s", debugLog)
-			}
-		}
-	}()
+	go forwardDirectSearchLog(directSearchCtx, directSearch)
+
+	if conf.Directsearch.FastScan {
+		return fastSearchGroups(directSearchCtx, directSearchConfig, name)
+	}
 
 	// iterate over groups
 	var searchInGroupError error

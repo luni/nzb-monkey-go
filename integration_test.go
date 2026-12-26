@@ -399,5 +399,132 @@ cache_size = 100
 	if !strings.Contains(out, "served from cache") && !strings.Contains(out, "Result cache") {
 		t.Fatalf("expected cache hit message in output:\n%s", out)
 	}
+	if got := server.xfeatureRequests.Load(); got != 0 {
+		t.Fatalf("classic scan negotiated connection-wide compression %d time(s)", got)
+	}
+	assertSavedNzb(t, saveDir)
+}
+
+// TestIntegrationDirectsearchFastScan runs the subject-first scanner end to end.
+// The bulk scan must use XHDR subjects and only the one matching article may be
+// fetched as a full overview line.
+func TestIntegrationDirectsearchFastScan(t *testing.T) {
+	server := newFakeNNTPServer(t, noiseHandler(map[int]string{
+		150: "fast-needle [01/01] - \"fast-needle-150.part01.rar\" yEnc (1/1)",
+	}))
+	server.xfeature.Store(true)
+	server.groupHigh.Store(1000)
+	probe := overviewLine(1, "x", "y", "z", 1)
+	parsed, _ := time.Parse("Mon, 02 Jan 2006 15:04:05 -0700", strings.Split(probe, "\t")[3])
+	unixDate := parsed.Unix()
+
+	saveDir := t.TempDir()
+	extra := fmt.Sprintf(`[DIRECTSEARCH]
+host = "127.0.0.1"
+port = %d
+ssl = false
+skip_check = true
+username = "u"
+password = "p"
+connections = 4
+hours = 24
+forward_hours = 24
+step = 50
+overview_timeout = 10
+overview_retries = 1
+use_ansi_codes = false
+show_counter = false
+one_instance_only = false
+boundaries_scanner_step = 20
+boundaries_scanner_tolerance = 60
+fast_scan = true
+`, server.port())
+	cfgPath := writeIntegrationConfig(t, "directsearch = 1", saveDir, extra)
+	nzblnk := fmt.Sprintf("nzblnk:?t=Integration.Title&h=fast-needle&g=alt.binaries.test&d=%d", unixDate)
+
+	out, code := runIntegration(t, cfgPath, nzblnk)
+	if code != 0 {
+		t.Fatalf("expected exit code 0, got %d\n%s", code, out)
+	}
+	if server.xhdrSubjectRequests.Load() == 0 {
+		t.Fatalf("fast scan did not read subjects through XHDR\n%s", out)
+	}
+	if server.xfeatureRequests.Load() == 0 {
+		t.Fatalf("fast scan did not negotiate response compression\n%s", out)
+	}
+	if got := server.overRanges.Load(); got != 1 {
+		t.Fatalf("fast scan made %d overview requests, want only the one hit range\n%s", got, out)
+	}
+	nzb := assertSavedNzb(t, saveDir)
+	if !strings.Contains(nzb, "fast-needle-150.part01.rar") {
+		t.Fatalf("saved NZB does not contain the needle:\n%s", nzb)
+	}
+}
+
+// TestIntegrationDirectsearchFastScanResultCache verifies that fast-scan hits
+// are stored in the exact-result cache and replayed without another subject scan.
+func TestIntegrationDirectsearchFastScanResultCache(t *testing.T) {
+	server := newFakeNNTPServer(t, noiseHandler(map[int]string{
+		150: "fast-cache-needle [01/01] - \"fast-cache-needle-150.part01.rar\" yEnc (1/1)",
+	}))
+	server.groupHigh.Store(1000)
+	probe := overviewLine(1, "x", "y", "z", 1)
+	parsed, _ := time.Parse("Mon, 02 Jan 2006 15:04:05 -0700", strings.Split(probe, "\t")[3])
+	unixDate := parsed.Unix()
+
+	saveDir := t.TempDir()
+	cacheDir := filepath.Join(t.TempDir(), "cache")
+	extra := fmt.Sprintf(`[DIRECTSEARCH]
+host = "127.0.0.1"
+port = %d
+ssl = false
+skip_check = true
+username = "u"
+password = "p"
+connections = 4
+hours = 24
+forward_hours = 24
+step = 50
+overview_timeout = 10
+overview_retries = 1
+use_ansi_codes = false
+show_counter = false
+one_instance_only = false
+boundaries_scanner_step = 20
+boundaries_scanner_tolerance = 60
+fast_scan = true
+cache = true
+cache_path = "%s"
+cache_size = 100
+`, server.port(), filepath.ToSlash(cacheDir))
+	cfgPath := writeIntegrationConfig(t, "directsearch = 1", saveDir, extra)
+	nzblnk := fmt.Sprintf("nzblnk:?t=Integration.Title&h=fast-cache-needle&g=alt.binaries.test&d=%d", unixDate)
+
+	out, code := runIntegration(t, cfgPath, nzblnk)
+	if code != 0 {
+		t.Fatalf("first run failed with %d\n%s", code, out)
+	}
+	if server.xhdrSubjectRequests.Load() == 0 {
+		t.Fatalf("first fast-scan run did not read subjects\n%s", out)
+	}
+	if server.xfeatureRequests.Load() == 0 {
+		t.Fatalf("fast scan did not try to negotiate compression\n%s", out)
+	}
+
+	server.xhdrSubjectRequests.Store(0)
+	server.overRanges.Store(0)
+	out, code = runIntegration(t, cfgPath, nzblnk)
+	if code != 0 {
+		t.Fatalf("second run failed with %d\n%s", code, out)
+	}
+	if !strings.Contains(out, "Result cache") {
+		t.Fatalf("expected result-cache hit in output:\n%s", out)
+	}
+	if got := server.xhdrSubjectRequests.Load(); got != 0 {
+		t.Fatalf("cached fast scan still made %d subject requests\n%s", got, out)
+	}
+	if got := server.overRanges.Load(); got != 0 {
+		t.Fatalf("cached fast scan still made %d overview requests\n%s", got, out)
+	}
 	assertSavedNzb(t, saveDir)
 }

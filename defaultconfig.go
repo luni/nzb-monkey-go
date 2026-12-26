@@ -224,10 +224,17 @@ one_instance_only = true
 boundaries_scanner_step = 500
 # Tolerance in seconds for the boundaries scanner to consider a date close enough to the target (default = 30)
 boundaries_scanner_tolerance = 30
-# Request overview data compressed (XZVER) if the cached overview scanner is
-# used and the usenet server supports it - reduces the transferred data by
-# roughly 3-8x (default = true, requires cache = true, automatically falls
-# back if unsupported)
+# Use the fast subject-first direct search: locate the search window by date,
+# scan article subjects outward from the NZBLNK date, and fetch full overview
+# data only for matching articles (default = false; false keeps the classic
+# overview scanner)
+fast_scan = false
+# Stop the fast scan in a group once the matched subjects form a complete post
+# (default = true, only used with fast_scan = true)
+stop_when_complete = true
+# Request NNTP data compressed when supported. With fast_scan this uses
+# XFEATURE COMPRESS GZIP; with the cached overview scanner this uses XZVER
+# (default = true, automatically falls back if unsupported)
 compression = true
 # Cache downloaded message overviews locally and serve already scanned message ranges
 # from the cache instead of the usenet server (default = false)
