@@ -187,6 +187,35 @@ func TestNzbDateSpanAndProbeSpacing(t *testing.T) {
 	}
 }
 
+func TestUsablePostSpan(t *testing.T) {
+	link := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC).Unix()
+	hour := int64(3600)
+	day := 24 * hour
+
+	cases := []struct {
+		name  string
+		span  []int64
+		link  int64
+		exact bool
+		want  bool
+	}{
+		{"around an exact link date", []int64{link - hour, link + hour}, link, true, true},
+		{"inside a day-precision link", []int64{link + 20*hour, link + 22*hour}, link, false, true},
+		{"spread reposts are not one upload", []int64{link - day, link + 4*day}, link, true, false},
+		{"far in the future", []int64{link + 9*day, link + 9*day + hour}, link, true, false},
+		{"far in the past", []int64{link - 9*day, link - 9*day + hour}, link, true, false},
+		{"inverted", []int64{link + hour, link - hour}, link, true, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			reason, got := usablePostSpan(tc.span, tc.link, tc.exact)
+			if got != tc.want {
+				t.Fatalf("usablePostSpan = %v (%s), want %v", got, reason, tc.want)
+			}
+		})
+	}
+}
+
 func TestResultCacheModeSeparatesScannerBehavior(t *testing.T) {
 	oldConf := conf
 	oldStart, oldEnd := startDate, endDate

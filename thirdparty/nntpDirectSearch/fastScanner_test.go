@@ -336,8 +336,9 @@ func TestFastMessageScanner(t *testing.T) {
 	}
 }
 
-// a chunk the server keeps failing is given up, the rest is searched
-func TestFastScanSkipsFailingChunk(t *testing.T) {
+// a chunk the server keeps failing is read again in pieces; only the piece
+// with the same failing request bounds is given up, the rest is searched
+func TestFastScanSplitsFailingChunk(t *testing.T) {
 	f := newFakeNNTP()
 	f.hangChunk = 0
 	f.badChunk = 100001
@@ -348,8 +349,55 @@ func TestFastScanSkipsFailingChunk(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkPost(t, nzbs)
-	if got := ds.GetLinesRead(); got < uint64(f.total-fastChunk) {
-		t.Fatalf("read %d subjects, want all but one chunk", got)
+	if got := ds.GetLinesRead(); got < uint64(f.total-fastChunk/2) {
+		t.Fatalf("read %d subjects, want all but one quarter chunk", got)
+	}
+}
+
+func TestFastQueueSplitsFailingChunk(t *testing.T) {
+	chunk := &fastItem{first: 1, last: 1000}
+	q := newFastQueue([]*fastItem{chunk}, nil, 0)
+	items := q.take(1)
+	if len(items) != 1 {
+		t.Fatalf("take returned %d items", len(items))
+	}
+	q.finish(&fastReq{items: items}, make([]bool, len(items)), fmt.Errorf("chunk failed"), func(string) {})
+
+	if !chunk.done {
+		t.Fatal("failed parent chunk is still open")
+	}
+	if len(q.retry) != fastRescueParts {
+		t.Fatalf("got %d rescue pieces, want %d", len(q.retry), fastRescueParts)
+	}
+	wantFirst := uint(1)
+	for _, piece := range q.retry {
+		if !piece.piece || !piece.queued || piece.done {
+			t.Fatalf("invalid rescue piece %+v", piece)
+		}
+		if piece.first != wantFirst {
+			t.Fatalf("piece starts at %d, want %d", piece.first, wantFirst)
+		}
+		wantFirst = piece.last + 1
+	}
+	if wantFirst != 1001 {
+		t.Fatalf("pieces end at %d, want 1001", wantFirst)
+	}
+	if q.open != fastRescueParts || q.coverageOpen != fastRescueParts {
+		t.Fatalf("coverage after split: open %d coverageOpen %d", q.open, q.coverageOpen)
+	}
+
+	for len(q.retry) > 0 {
+		batch := q.take(1)
+		if len(batch) != 1 {
+			t.Fatalf("rescue take returned %d items", len(batch))
+		}
+		q.finish(&fastReq{items: batch}, []bool{false}, fmt.Errorf("piece failed"), func(string) {})
+	}
+	if q.failed != fastRescueParts || q.failedArticles != 1000 {
+		t.Fatalf("dropped coverage: %d ranges, %d articles", q.failed, q.failedArticles)
+	}
+	if !q.stopped {
+		t.Fatal("queue did not stop after the rescue pieces were given up")
 	}
 }
 
@@ -513,6 +561,22 @@ func TestMatchFastSubjectHTMLCleanup(t *testing.T) {
 	}
 	if matchFastSubject(matcher, []byte(`[1/1] - noise yEnc (1/1)`)) {
 		t.Fatal("noise subject matched")
+	}
+}
+
+func TestCompletenessRejectsImpossibleCounters(t *testing.T) {
+	c := &completeness{posts: map[string]*postFiles{}}
+	c.add(`[1/1] - "x.part1.rar" yEnc (0/2)`)
+	c.add(`[1/1] - "x.part1.rar" yEnc (3/2)`)
+	c.add(`[0/1] - "x.part1.rar" yEnc (1/2)`)
+	c.add(`[2/1] - "x.part1.rar" yEnc (2/2)`)
+	c.add(`[1/1] - "x.part1.rar" yEnc (1/2)`)
+	if c.complete() {
+		t.Fatal("impossible counters satisfied completeness")
+	}
+	c.add(`[1/1] - "x.part1.rar" yEnc (2/2)`)
+	if !c.complete() {
+		t.Fatal("valid counters did not satisfy completeness")
 	}
 }
 

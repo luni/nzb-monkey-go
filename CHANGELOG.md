@@ -8,6 +8,8 @@
 - nntpPool: fix cancellation of one caller closing the shared connection pool and blocking forever while waiting for a new connection
 - directsearch: fast-scan results participate in the exact-result cache when `cache` is enabled; corrupt result objects are treated as misses and decompressed result objects are size-capped
 - directsearch: harden fast scanning against cancellation stalls, permanently unavailable connections and probe retries that must not affect scan coverage
+- directsearch: ignore implausibly spread or date-inconsistent partial posts when narrowing later groups, and reject impossible file/segment counters during fast-scan completion detection
+- directsearch: split repeatedly failing fast-scan ranges into smaller pieces before dropping coverage, so one broken compressed or backend response does not make a post look incomplete
 
 #### v0.4.1
 

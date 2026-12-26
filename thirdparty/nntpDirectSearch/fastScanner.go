@@ -63,6 +63,7 @@ const (
 type fastItem struct {
 	first, last uint
 	probe       bool
+	piece       bool // part of a chunk that kept failing (not split again)
 	done        bool
 	queued      bool // waiting to be sent (first time or again after a failure)
 	hedged      bool // this attempt already got its extra copy
@@ -81,18 +82,45 @@ type fastReq struct {
 // fastQueue hands out ranges to the workers: copies of slow requests first, then
 // probes, then failed ranges, then new chunks in order of distance to the center.
 type fastQueue struct {
-	mu           sync.Mutex
-	cond         *sync.Cond
-	items        []*fastItem // chunks, sorted by distance to the center
-	next         int         // first chunk in items that may still be unsent
-	probes       []*fastItem
-	retry        []*fastItem
-	open         int  // items not done yet
-	coverageOpen int  // chunks (not probes) whose coverage is not decided yet
-	stopped      bool // complete post found, coverage finished, or fatal error
-	retries      int
-	failed       int
-	inFlight     map[*fastReq]struct{}
+	mu             sync.Mutex
+	cond           *sync.Cond
+	items          []*fastItem // chunks, sorted by distance to the center
+	next           int         // first chunk in items that may still be unsent
+	probes         []*fastItem
+	retry          []*fastItem
+	open           int  // items not done yet
+	coverageOpen   int  // chunks (not probes) whose coverage is not decided yet
+	stopped        bool // complete post found, coverage finished, or fatal error
+	retries        int
+	failed         int
+	failedArticles uint64
+	inFlight       map[*fastReq]struct{}
+}
+
+// fastRescueParts/fastRescueMin: a chunk that keeps failing is split into
+// this many pieces (at least fastRescueMin articles each) before its coverage is
+// given up. Different request bounds often avoid a broken compressed response or
+// a slow backend range.
+const (
+	fastRescueParts = 4
+	fastRescueMin   = 100
+)
+
+// splitFastItem returns the range of it as pieces queued for another attempt.
+func splitFastItem(it *fastItem) []*fastItem {
+	span := int(it.last - it.first + 1)
+	size := max(fastRescueMin, (span+fastRescueParts-1)/fastRescueParts)
+	var out []*fastItem
+	for a := it.first; a <= it.last; {
+		remaining := it.last - a + 1
+		n := min(uint(size), remaining)
+		out = append(out, &fastItem{first: a, last: a + n - 1, piece: true, queued: true})
+		if n == remaining {
+			break
+		}
+		a += n
+	}
+	return out
 }
 
 func newFastQueue(items, probes []*fastItem, retries int) *fastQueue {
@@ -260,6 +288,22 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 			it.fails++
 		}
 		if it.fails > q.retries {
+			// A range the server keeps failing is first read again in pieces:
+			// different bounds produce a different compressed stream and often a
+			// different backend request. Only a piece that fails as well is given up.
+			if !it.probe && !it.piece && it.last-it.first+1 > fastRescueMin {
+				pieces := splitFastItem(it)
+				it.done = true
+				q.open--
+				q.coverageOpen--
+				for _, piece := range pieces {
+					q.open++
+					q.coverageOpen++
+					q.retry = append(q.retry, piece)
+				}
+				log(fmt.Sprintf("Fast scan: splitting articles %d-%d into %d pieces after %d failures: %v", it.first, it.last, len(pieces), it.fails, err))
+				continue
+			}
 			// give the range up and go on: one range the server keeps failing must not cost
 			// the whole search. Probes are only an acceleration hint: their articles are
 			// still covered by the regular chunks, so they do not count as dropped coverage.
@@ -267,6 +311,7 @@ func (q *fastQueue) finish(r *fastReq, ok []bool, err error, log func(string)) (
 			q.open--
 			if !it.probe {
 				q.failed++
+				q.failedArticles += uint64(it.last - it.first + 1)
 				q.coverageOpen--
 			}
 			log(fmt.Sprintf("Fast scan: giving up articles %d-%d after %d failures: %v", it.first, it.last, it.fails, err))
@@ -500,17 +545,7 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 			ranges[i] = [2]int{int(it.first), int(it.last)}
 		}
 		lines := 0
-		cur := -1
-		err := conn.HeaderLinesPipelined("Subject", ranges, func(i, n int, v []byte) error {
-			if i != cur { // the answers come in order: the ranges before i are complete
-				for j := cur + 1; j < i; j++ {
-					ok[j] = true
-				}
-				if cur >= 0 {
-					ok[cur] = true
-				}
-				cur = i
-			}
+		results, callErr := conn.HeaderLinesPipelinedDetailed("Subject", ranges, func(i, n int, v []byte) error {
 			if lines++; lines%500 == 0 {
 				conn.SetReadDeadline(time.Now().Add(fastStall))
 			}
@@ -537,12 +572,20 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 			}
 			return nil
 		})
-		if err == nil {
-			for j := range ok {
-				ok[j] = true
+		if callErr != nil {
+			return callErr
+		}
+		var firstErr error
+		for i, err := range results {
+			if err == nil {
+				ok[i] = true
+				continue
+			}
+			if firstErr == nil {
+				firstErr = err
 			}
 		}
-		return err
+		return firstErr
 	})
 	if lastErr := ms.lastError.Load(); lastErr != nil {
 		return nil, lastErr.(error)
@@ -551,8 +594,9 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 		return nil, ErrMessageScannerCancelled
 	}
 	ms.droppedRanges.Store(int64(q.failed))
-	if q.failed*2 > len(chunks) {
-		return nil, ErrRetrievingMessageOverview(first, last, fmt.Errorf("%d of %d chunks failed", q.failed, len(chunks)))
+	totalArticles := uint64(last - first + 1)
+	if q.failedArticles*2 > totalArticles {
+		return nil, ErrRetrievingMessageOverview(first, last, fmt.Errorf("%d of %d articles unread after %d ranges failed", q.failedArticles, totalArticles, q.failed))
 	}
 	return hits, nil
 }
@@ -693,6 +737,9 @@ func (c *completeness) add(subject string) {
 	s, err := subjectparser.Parse(subject)
 	if err != nil || s.TotalFiles == 0 || s.TotalSegments == 0 {
 		return // without counters completeness cannot be judged
+	}
+	if s.File < 1 || s.File > s.TotalFiles || s.Segment < 1 || s.Segment > s.TotalSegments {
+		return // impossible counters must not satisfy completeness
 	}
 	key := s.Header + "\x00" + strconv.Itoa(s.TotalFiles)
 	p := c.posts[key]

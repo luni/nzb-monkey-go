@@ -20,6 +20,15 @@ import (
 // narrowMargin: the other groups of a crosspost are searched this far around the post
 const narrowMargin = time.Hour
 
+// Limits for using the file dates of a partial find to narrow later groups.
+// Files spread over more than postSpanMax are usually reposts of individual
+// files, not one upload; files far outside the NZBLNK date belong to another
+// upload. Both cases previously narrowed later groups to the wrong articles.
+const (
+	postSpanMax   = 72 * time.Hour
+	linkDateSlack = 7 * 24 * time.Hour
+)
+
 type fastPlan struct {
 	group               string
 	ds                  *nntpDirectSearch.DirectSearch
@@ -113,7 +122,13 @@ func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConf
 			return nil
 		}
 		if !complete && span == nil {
-			span = nzbDateSpan(nzbs)
+			if candidate := nzbDateSpan(nzbs); candidate != nil {
+				if reason, ok := usablePostSpan(candidate, args.UnixDate, args.IsTimestamp); ok {
+					span = candidate
+				} else {
+					Log.Info("Not narrowing later groups by the incomplete post: %s", reason)
+				}
+			}
 		}
 	}
 	return nil
@@ -249,6 +264,26 @@ func probeSpacing(size uint) uint {
 
 func fastBoundaryTolerance() time.Duration {
 	return time.Duration(conf.Directsearch.BoundariesScannerTolerance) * time.Second
+}
+
+// usablePostSpan reports whether the file dates of a partial find describe
+// the upload named by the link closely enough to narrow later groups by them.
+func usablePostSpan(span []int64, linkUnix int64, exactTimestamp bool) (string, bool) {
+	if len(span) != 2 || span[0] <= 0 || span[1] < span[0] {
+		return "the file dates are unusable", false
+	}
+	if span[1]-span[0] > int64(postSpanMax/time.Second) {
+		return "the file dates span more than 72 hours and are probably reposts", false
+	}
+	linkEnd := linkUnix
+	if !exactTimestamp {
+		linkEnd += 24 * 60 * 60 // a day-precision link covers the whole day
+	}
+	slack := int64(linkDateSlack / time.Second)
+	if span[0] > linkEnd+slack || span[1] < linkUnix-slack {
+		return "the file dates are far from the date of the link", false
+	}
+	return "", true
 }
 
 // nzbDateSpan returns the earliest and latest file date of the largest post.
