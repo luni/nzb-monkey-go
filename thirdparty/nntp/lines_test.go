@@ -120,6 +120,15 @@ func TestLines(t *testing.T) {
 				t.Fatalf("lines per range %v", count)
 			}
 
+			// the detailed variant reports the failing middle range without implicating its neighbours
+			results, err := c.HeaderLinesPipelinedDetailed("Subject", [][2]int{{1, 2}, {666, 700}, {2001, 2002}}, func(i, n int, v []byte) error { return nil })
+			if err != nil {
+				t.Fatalf("detailed pipelined call: %v", err)
+			}
+			if len(results) != 3 || results[0] != nil || results[1] == nil || !strings.Contains(results[1].Error(), "430") || results[2] != nil {
+				t.Fatalf("detailed range results %v", results)
+			}
+
 			// ErrStop skips the rest, the connection stays in sync
 			seen := 0
 			if err := c.HeaderLines("Date", 1, 5000, func(n int, v []byte) error { seen++; return ErrStop }); err != nil || seen != 1 {

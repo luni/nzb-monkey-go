@@ -61,12 +61,29 @@ func (c *Conn) HeaderLines(header string, begin, end int, fn func(number int, va
 // for one range is returned after all answers have been read, so the connection stays in
 // sync.
 func (c *Conn) HeaderLinesPipelined(header string, ranges [][2]int, fn func(rangeIndex, number int, value []byte) error) error {
+	results, err := c.HeaderLinesPipelinedDetailed(header, ranges, fn)
+	if err != nil {
+		return err
+	}
+	for _, err := range results {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// HeaderLinesPipelinedDetailed is HeaderLinesPipelined with one result per
+// range. A range the server rejects does not make the successful ranges around
+// it look failed. A transport error is repeated for the range it happened in
+// and all following ranges, because their answers can no longer be read.
+func (c *Conn) HeaderLinesPipelinedDetailed(header string, ranges [][2]int, fn func(rangeIndex, number int, value []byte) error) ([]error, error) {
 	if c.isClosed() {
-		return ProtocolError("connection closed")
+		return nil, ProtocolError("connection closed")
 	}
 	if c.br != nil {
 		if err := c.br.discard(); err != nil {
-			return err
+			return nil, err
 		}
 		c.br = nil
 	}
@@ -75,21 +92,22 @@ func (c *Conn) HeaderLinesPipelined(header string, ranges [][2]int, fn func(rang
 		fmt.Fprintf(&b, "XHDR %s %d-%d\r\n", header, r[0], r[1])
 	}
 	if _, err := io.WriteString(c.conn, b.String()); err != nil {
-		return err
+		return nil, err
 	}
-	var firstErr error
+	results := make([]error, len(ranges))
 	for i := range ranges {
 		code, status, err := c.readStatus()
 		if err != nil {
-			return err // stream broken: discard the connection
+			for j := i; j < len(ranges); j++ {
+				results[j] = err
+			}
+			return results, nil
 		}
 		if code == 420 || code == 423 {
 			continue // no articles in this range
 		}
 		if code != 221 {
-			if firstErr == nil {
-				firstErr = Error{code, status}
-			}
+			results[i] = Error{code, status}
 			continue
 		}
 		idx := i
@@ -104,11 +122,15 @@ func (c *Conn) HeaderLinesPipelined(header string, ranges [][2]int, fn func(rang
 			}
 			return fn(idx, n, line[sp+1:])
 		})
-		if err != nil && err != ErrStop {
-			return err
+		if err != nil {
+			results[i] = err
+			for j := i + 1; j < len(ranges); j++ {
+				results[j] = err
+			}
+			return results, nil
 		}
 	}
-	return firstErr
+	return results, nil
 }
 
 // OverviewLines streams the overview lines of articles begin..end to fn, raw (tab
