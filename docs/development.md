@@ -4,10 +4,8 @@ NZB Monkey Go is a single Go module in the repository root - no internal package
 just files grouped by concern. The patched NNTP libraries in `thirdparty/` are
 nested modules for licensing/upstream comparison reasons; root-level `./...`
 commands compile them through the root module's `replace` directives, but do not
-run the nested module tests. Run `go test -race ./...` in `thirdparty/nntp` as
-well when changing the vendored NNTP code. `thirdparty/nntpPool` cannot be
-tested standalone until its `CloseConn` dependency exists in an upstream nntp
-release.
+run the nested module tests. Run the nested module tests as well when changing
+the vendored NNTP code.
 
 ## Build and test
 
@@ -16,6 +14,8 @@ go build ./...
 go vet ./...
 go test -race ./...
 (cd thirdparty/nntp && go vet ./... && go test -race ./...)
+(cd thirdparty/nntpPool && go vet ./... && go test -race ./...)
+(cd thirdparty/nntpDirectSearch && go vet ./... && go test -race ./...)
 ```
 
 The test suite uses only local fake servers (a fake NNTP server and HTTP test
@@ -41,7 +41,7 @@ Dependabot keeps the Go module dependencies up to date.
 | Entry point, result pipeline | `main.go` |
 | CLI arguments, NZBLNK parsing | `arguments.go` |
 | Configuration loading, defaults | `configuration.go`, `defaultconfig.go`, `checkforconfig.go`, `setpaths_*.go` |
-| Search engines | `searchengines.go` (nzbindex, nzbking, binsearch, newznab), `easynews.go`, `nzbdirectsearch.go`, `directsearch_cache.go`, `nntp.go` |
+| Search engines | `searchengines.go` (nzbindex, nzbking, binsearch, newznab), `easynews.go`, `nzbdirectsearch.go`, `fastsearch.go`, `directsearch_cache.go`, `nntp.go` |
 | NZB targets | `targets.go`, `target_execute.go`, `target_sabnzbd.go`, `target_nzbget.go`, `target_synologyds.go` |
 | Web service | `serve.go`, `sabnzbd_api.go`, `sabnzbd_ini.go`, embedded UI `assets/serve.html` |
 | Categories | `categories.go` |

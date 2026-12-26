@@ -13,7 +13,7 @@ NZB Monkey Go also includes the functionality of the [NZBSearcher](https://githu
 
 - Handles `nzblnk://` URIs - register it as protocol handler and click NZBLNKs in your browser
 - Searches NZBIndex, NZBKing, Binsearch, Easynews and any Newznab-compatible indexer
-- Searches article headers directly on your usenet server (directsearch) - no indexer needed
+- Searches article headers directly on your usenet server (directsearch), including an optional subject-first fast scan - no indexer needed
 - Verifies NZB completeness (missing files/segments) and picks the best result
 - Sends the NZB to SABnzbd, NZBGet or Synology DownloadStation - or just saves it to disk
 - Optional web service mode (`--serve`) with browser UI and JSON API

@@ -1,5 +1,14 @@
 ## Change log
 
+#### Unreleased
+
+- directsearch: optional subject-first fast scanner (`fast_scan`, `stop_when_complete` in section DIRECTSEARCH) adapted from nzblnk-turbo: date-positioned parallel window lookup, compressed subject scanning outward from the NZBLNK date, early completion detection, duplicated slow requests and full overview fetches only for matching articles
+- directsearch: normalized header matching now tolerates whitespace differences and non-ASCII characters dropped or mangled by posting tools, in both fast and cached/classic scan paths
+- nntp: support compressed XHDR/XOVER line streaming via XFEATURE COMPRESS GZIP TERMINATOR, larger read buffers, fewer pool health-check round trips, correct parsing of Date headers with trailing zone comments and a read-free idempotent QUIT close path
+- nntpPool: fix cancellation of one caller closing the shared connection pool and blocking forever while waiting for a new connection
+- directsearch: fast-scan results participate in the exact-result cache when `cache` is enabled; corrupt result objects are treated as misses and decompressed result objects are size-capped
+- directsearch: harden fast scanning against cancellation stalls, permanently unavailable connections and probe retries that must not affect scan coverage
+
 #### v0.4.1
 
 - directsearch: fix: better handling of overview timeouts and cancellation

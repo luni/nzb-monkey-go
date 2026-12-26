@@ -24,6 +24,11 @@ be located on the server.
 
 ## How it works
 
+There are two scanner implementations. The classic scanner is the default;
+`fast_scan = true` enables the subject-first scanner adapted from nzblnk-turbo.
+
+### Classic scanner
+
 For every group in the NZBLNK:
 
 1. **Boundary scan** - the date window (`date - hours` to `date + forward_hours`,
@@ -37,21 +42,49 @@ For every group in the NZBLNK:
    assembled, which then goes through the usual completeness check and target
    pipeline.
 
-The scan reports throughput and a progress bar while running (`use_ansi_codes`,
-`show_counter`).
+### Fast scanner
+
+With `fast_scan = true`:
+
+1. **Date lookup** - the article windows of all groups are located in parallel
+   from a small number of optionally compressed `XHDR Date` probes. The smallest suitable
+   group is scanned first.
+2. **Subject scan** - only `XHDR Subject` data is read, in chunks ordered by
+   their distance to the article closest to the NZBLNK date. Large windows are
+   additionally sampled on a coarse grid so a large post far from that date is
+   found early. Slow chunks are duplicated instead of letting one stalled
+   response dominate the scan.
+3. **Early stop** - with `stop_when_complete = true`, subject counters such as
+   `[3/13]` and `(12/40)` are tracked and the scan stops once one complete post
+   is known.
+4. **Hit-only overview scan** - full overview lines are fetched only for the
+   matching articles, then assembled into the same NZB structure as the classic
+   scanner.
+
+The fast scanner usually transfers far less data than the classic scanner,
+especially in large groups or wide date windows. It does not use or populate the
+block overview cache; the exact-result cache described below still applies.
+Set `fast_scan = false` to return to the classic scanner.
+
+Both scanners report progress while running (`use_ansi_codes`, `show_counter`).
 
 ## Important options
 
 See the [configuration reference](configuration.md#directsearch) for all keys.
 
-- `connections` - parallel NNTP connections for overview requests (default 20).
+- `connections` - parallel NNTP connections for header/overview requests (default 20).
   This must fit within your provider's simultaneous connection limit; if you share
   the account with a downloader, keep headroom or use `sabnzbd_pause` in
   [web service mode](web-service.md).
+- `fast_scan` - use the subject-first scanner (default false). This is the
+  recommended mode for large groups and wide windows once it has been verified
+  against your provider; the classic scanner remains available as a fallback.
+- `stop_when_complete` - let the fast scanner stop as soon as the matched
+  subjects form a complete post (default true).
 - `hours` / `forward_hours` - the search window around the provided date
   (default ±12 h). Widen it when posts are frequently found outside the default
   window; a wider window means more headers to scan.
-- `step` - articles per overview request (default 20000).
+- `step` - articles per overview request of the classic scanner (default 20000).
 - `overview_timeout` / `overview_retries` - per-request timeout and retry count.
 - `skip` - skip the direct search when `best_nzb` already produced a complete NZB
   (default true). Direct search is the most expensive engine, so it is listed last
@@ -61,13 +94,16 @@ See the [configuration reference](configuration.md#directsearch) for all keys.
 - `one_instance_only` - a per-user lock file prevents two direct searches from
   running at the same time, which would multiply the connection usage.
 - `boundaries_scanner_step` / `boundaries_scanner_tolerance` - tuning of the
-  boundary scan (defaults 500 / 30 s) - normally no need to change.
-- `compression` - request overview bodies compressed via XZVER when the
-  cached overview scanner is used and the server supports it (default true,
-  requires `cache = true`). XZVER is not standardized; both the Astraweb
-  yEnc-framed deflate variant and the binary zlib-stream variant used by
-  Diablo-based servers are supported. Unsupported or broken compressed
-  responses fall back to plain overviews automatically.
+  classic boundary scan / fast date lookup (defaults 500 / 30 s) - normally no
+  need to change.
+- `compression` - request compressed NNTP bodies when the server supports it
+  (default true). Fast scans use `XFEATURE COMPRESS GZIP`; the cached classic
+  scanner uses XZVER. XZVER is not standardized; both the Astraweb yEnc-framed
+  deflate variant and the binary zlib-stream variant used by Diablo-based
+  servers are supported. Unsupported compression falls back automatically.
+  If a server has the rare bug of cutting compressed answers short, affected
+  fast-scan chunks are retried and then skipped; disable `compression` if
+  results are missing on such a server.
 
 ## Multiple servers (fallback)
 
@@ -86,8 +122,11 @@ providers).
 
 ## Overview cache
 
-Directsearch can cache downloaded overview data so subsequent searches skip
-message ranges that were downloaded before:
+The classic scanner can cache downloaded overview data so subsequent searches
+skip message ranges that were downloaded before. The fast scanner does not use
+or populate these overview blocks - its subject-first pipeline normally needs
+only a small fraction of them - but both scanners use the exact-result cache
+described below when `cache = true`:
 
 ```ini
 [DIRECTSEARCH]
@@ -138,10 +177,11 @@ cache_ttl = 0             # hours after publication a cached block expires (0 = 
 On top of the overview blocks, each finished search stores its outcome in the
 namespace's `results/` directory: the matched overview lines on a hit, a bare
 marker on a miss. An identical search (same server, group, header and date
-window) is then answered instantly - even the boundary scan is skipped.
-Result objects expire after 24 hours so delayed message propagation can still
-surface, and they are excluded from `cache_size` accounting (they are a few
-hundred bytes each).
+window) can then skip the header scan. The classic scanner also skips its
+boundary scan; the fast scanner still performs its small date lookup before
+serving the cached outcome. Result objects expire after 24 hours so delayed
+message propagation can still surface, and they are excluded from `cache_size`
+accounting (they are usually small).
 
 ### Local backend
 
