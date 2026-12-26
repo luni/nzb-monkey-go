@@ -65,7 +65,15 @@ type Config struct {
 	MaxTooManyConnsErrors uint32
 	// Number of max consecutive connection errors after which the pool fails if no connection could be established at all (0 = disabled)
 	MaxConnErrors uint32
+	// Ask the server to compress multi-line responses (XFEATURE COMPRESS GZIP); ignored if unsupported
+	Compression bool
 }
+
+// healthCheckGrace: connections idle for less than this are not pinged on Get.
+const healthCheckGrace = 5 * time.Second
+
+// commandSetupTimeout bounds authentication and compression negotiation.
+const commandSetupTimeout = 30 * time.Second
 
 type NNTPConn struct {
 	*nntp.Conn
@@ -86,6 +94,7 @@ type connectionPool struct {
 	pass                  string
 	maxConns              uint32
 	connWaitTime          time.Duration
+	compression           bool
 	idleTimeout           time.Duration
 	healthCheck           bool
 	maxTooManyConnsErrors uint32
@@ -125,6 +134,7 @@ func New(cfg *Config, initialConns uint32) (ConnectionPool, error) {
 		pass:                  cfg.Pass,
 		maxConns:              cfg.MaxConns,
 		connWaitTime:          cfg.ConnWaitTime,
+		compression:           cfg.Compression,
 		idleTimeout:           cfg.IdleTimeout,
 		healthCheck:           cfg.HealthCheck,
 		maxTooManyConnsErrors: cfg.MaxTooManyConnsErrors,
@@ -153,6 +163,12 @@ func New(cfg *Config, initialConns uint32) (ConnectionPool, error) {
 	return pool, nil
 }
 
+func (cp *connectionPool) getFatalError() error {
+	cp.connsMutex.RLock()
+	defer cp.connsMutex.RUnlock()
+	return cp.fatalError
+}
+
 // Retrieves connection from the pool if it exists or opens new connection.
 func (cp *connectionPool) Get(ctx context.Context) (*NNTPConn, error) {
 	defer func() {
@@ -164,19 +180,18 @@ func (cp *connectionPool) Get(ctx context.Context) (*NNTPConn, error) {
 		}
 	}()
 	for {
-		if cp.fatalError != nil {
+		if fatal := cp.getFatalError(); fatal != nil {
 			cp.Close()
-			return nil, cp.fatalError
+			return nil, fatal
 		}
 		select {
 		case <-ctx.Done():
-			cp.Close()
 			return nil, ctx.Err()
 
 		case conn, ok := <-cp.connsChan:
 			if !ok {
-				if cp.fatalError != nil {
-					return nil, cp.fatalError
+				if fatal := cp.getFatalError(); fatal != nil {
+					return nil, fatal
 				}
 				return nil, errPoolWasClosed
 			}
@@ -187,17 +202,21 @@ func (cp *connectionPool) Get(ctx context.Context) (*NNTPConn, error) {
 
 		default:
 			go cp.addConn()
-			conn, ok := <-cp.connsChan
-			if !ok {
-				if cp.fatalError != nil {
-					return nil, cp.fatalError
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case conn, ok := <-cp.connsChan:
+				if !ok {
+					if fatal := cp.getFatalError(); fatal != nil {
+						return nil, fatal
+					}
+					return nil, errPoolWasClosed
 				}
-				return nil, errPoolWasClosed
+				if !cp.checkConnIsHealthy(conn) {
+					continue
+				}
+				return &conn, nil
 			}
-			if !cp.checkConnIsHealthy(conn) {
-				continue
-			}
-			return &conn, nil
 		}
 	}
 }
@@ -284,12 +303,23 @@ func (cp *connectionPool) factory() (*nntp.Conn, error) {
 		}
 		return nil, err
 	}
+	conn.SetDeadline(time.Now().Add(commandSetupTimeout))
 	if err = conn.Authenticate(cp.user, cp.pass); err != nil {
 		if conn != nil {
 			conn.Quit()
 		}
 		return nil, err
 	}
+	if cp.compression && !conn.EnableCompression() {
+		// A normal refusal keeps the connection in sync. A timeout or broken stream
+		// is indistinguishable here, though, and a late XFEATURE answer would poison
+		// the next command; one DATE round trip verifies the connection before use.
+		if _, err := conn.Date(); err != nil {
+			conn.Quit()
+			return nil, fmt.Errorf("compression negotiation left the connection unusable: %w", err)
+		}
+	}
+	conn.SetDeadline(time.Time{})
 	return conn, nil
 }
 
@@ -340,12 +370,18 @@ func (cp *connectionPool) addConn() {
 			cp.error(err)
 			// abort and handle error
 			abort()
-			if cp.maxTooManyConnsErrors > 0 && (err.Error()[0:3] == "482" || err.Error()[0:3] == "502") && cp.conns > 0 {
-				// handle too many connections error
-				cp.tooManyConnsErrors++
-				if cp.tooManyConnsErrors >= cp.maxTooManyConnsErrors && cp.serverLimit > cp.conns {
-					cp.serverLimit = cp.conns
-					cp.error(fmt.Errorf("reducing max connections to %v due to repeated 'too many connections' error", cp.serverLimit))
+			msg := err.Error()
+			busy := len(msg) >= 3 && (msg[0:3] == "482" || msg[0:3] == "502")
+			if busy {
+				// "too many connections": another client of the account (a download, a second
+				// search) holds them. Not a failure: keep retrying every connWaitTime and work
+				// with the connections available; never counted towards maxConnErrors.
+				if cp.maxTooManyConnsErrors > 0 && cp.conns > 0 {
+					cp.tooManyConnsErrors++
+					if cp.tooManyConnsErrors >= cp.maxTooManyConnsErrors && cp.serverLimit > cp.conns {
+						cp.serverLimit = cp.conns
+						cp.error(fmt.Errorf("reducing max connections to %v due to repeated 'too many connections' error", cp.serverLimit))
+					}
 				}
 			} else {
 				// handle any other error
@@ -414,8 +450,9 @@ func (cp *connectionPool) checkConnIsHealthy(conn NNTPConn) bool {
 		cp.closeConn(&conn)
 		return false
 	}
-	// closing unhealthy connection
-	if cp.healthCheck {
+	// closing unhealthy connection (a connection returned moments ago is healthy:
+	// skipping the DATE ping saves a round trip per request in busy scans)
+	if cp.healthCheck && conn.timestamp.Add(healthCheckGrace).Before(time.Now()) {
 		if err := conn.ping(); err != nil {
 			cp.debug("closing unhealthy connection")
 			cp.closeConn(&conn)
@@ -448,23 +485,27 @@ func (cp *connectionPool) debug(text string) {
 
 func (c *NNTPConn) Close() {
 	if !c.closed {
-		c.closed = true
 		if c.Conn != nil {
-			// CloseConn performs no reads on the connection, so closing is
-			// safe even while a stale reader goroutine is still parked on
-			// it - the parked read simply errors out. Quit() instead reads
-			// the reply on the shared bufio.Reader, which panics under
-			// concurrent use.
-			c.Conn.CloseConn()
+			go c.Conn.Quit()
 		}
+		c.closed = true
 	}
 }
 
 func (c *NNTPConn) ping() error {
-	if c.Conn != nil {
-		_, err := c.Conn.Date()
-		return err
-	} else {
+	if c.Conn == nil {
 		return errConnIsNil
 	}
+	if err := c.Conn.SetDeadline(time.Now().Add(healthCheckTimeout)); err != nil {
+		return err
+	}
+	_, err := c.Conn.Date()
+	if err == nil {
+		err = c.Conn.SetDeadline(time.Time{})
+	}
+	return err
 }
+
+// healthCheckTimeout bounds the DATE ping of an idle pooled connection. Without
+// it a silently dead connection can block checkout until the TCP stack gives up.
+const healthCheckTimeout = 10 * time.Second
