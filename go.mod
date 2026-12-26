@@ -26,15 +26,14 @@ require (
 )
 
 // Vendored copies of the Tensai75 NNTP libraries (MIT/BSD licensed).
-// thirdparty/nntp adds XZVER compressed overview support and Conn.CloseConn -
-// a close that performs no reads on the shared bufio.Reader.
-// thirdparty/nntpPool uses CloseConn in NNTPConn.Close instead of
-// `go Conn.Quit()`. Upstream Quit() reads the QUIT reply, which races with any
-// in-flight read on the same connection and panics inside bufio (slice bounds
-// out of range). See commit message and the vendored sources for details;
-// patches are meant to go upstream.
+// thirdparty/nntp adds XZVER compressed overview support, compressed header
+// line readers and a close path that performs no reads on the shared
+// bufio.Reader. thirdparty/nntpPool reduces avoidable health-check round
+// trips and negotiates response compression for the fast scanner.
+// thirdparty/nntpDirectSearch adds the subject-first fast scanner.
 replace (
 	github.com/Tensai75/nntp => ./thirdparty/nntp
+	github.com/Tensai75/nntpDirectSearch => ./thirdparty/nntpDirectSearch
 	github.com/Tensai75/nntpPool => ./thirdparty/nntpPool
 )
 
