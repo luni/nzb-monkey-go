@@ -20,6 +20,23 @@ const (
 	xzverFormatYEnc
 )
 
+// OverviewReaderCompressed is like OverviewReader but requests compressed
+// overview data via the unstandardized XZVER command. It supports the
+// yEnc-framed deflate variant documented by Astraweb and the binary
+// zlib-stream variant used by Diablo-based servers.
+// The returned reader yields the decompressed body - including the terminating
+// "." line - so the contract matches the uncompressed variant exactly.
+func (c *Conn) OverviewReaderCompressed(begin, end int) (*bufio.Reader, error) {
+	if _, _, err := c.cmd(224, "XZVER %d-%d", begin, end); err != nil {
+		return nil, err
+	}
+	reader, err := newCompressedOverviewReader(c.r)
+	if err != nil {
+		return nil, err
+	}
+	return bufio.NewReaderSize(reader, 128*1024), nil
+}
+
 // compressedOverviewReader converts the supported XZVER wire dialects into
 // the same response shape as an uncompressed OVER response: overview lines
 // followed by a terminating dot line. XZVER was never standardized: Astraweb

@@ -17,6 +17,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -50,10 +51,16 @@ type ProtocolError string
 // an io.Reader), that io.Reader is only valid until the next call to a
 // method of Conn.
 type Conn struct {
-	conn  io.WriteCloser
-	r     *bufio.Reader
-	br    *bodyReader
-	close bool
+	conn io.WriteCloser
+	r    *bufio.Reader
+	br   *bodyReader
+	// set by Quit, possibly from another goroutine while a read is in progress: atomic
+	// (Go 1.16: no atomic.Bool)
+	closed int32
+
+	compress bool   // XFEATURE COMPRESS GZIP TERMINATOR accepted (lines.go)
+	noOver   bool   // the server rejected OVER: use XOVER directly
+	group    string // group selected by the last successful Group call
 }
 
 type deadlineConn interface {
@@ -197,15 +204,22 @@ func maybeId(cmd, id string) string {
 func newConn(c net.Conn) (res *Conn, err error) {
 	res = &Conn{
 		conn: c,
-		r:    bufio.NewReaderSize(c, 4096),
+		r:    bufio.NewReaderSize(c, 256*1024), // header scans read MBs per request
 	}
 
+	if dc, ok := c.(deadlineConn); ok {
+		dc.SetDeadline(time.Now().Add(handshakeTimeout))
+		defer dc.SetDeadline(time.Time{})
+	}
 	if _, err = res.r.ReadString('\n'); err != nil {
 		return
 	}
 
 	return
 }
+
+// handshakeTimeout bounds connection establishment and the server's greeting.
+const handshakeTimeout = 30 * time.Second
 
 // Dial connects to an NNTP server.
 // The network and addr are passed to net.Dial to
@@ -215,7 +229,7 @@ func newConn(c net.Conn) (res *Conn, err error) {
 //
 //	conn, err := nntp.Dial("tcp", "my.news:nntp")
 func Dial(network, addr string) (*Conn, error) {
-	c, err := net.Dial(network, addr)
+	c, err := (&net.Dialer{Timeout: handshakeTimeout}).Dial(network, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -225,7 +239,7 @@ func Dial(network, addr string) (*Conn, error) {
 // Same as Dial but handles TLS connections
 func DialTLS(network, addr string, config *tls.Config) (*Conn, error) {
 	// dial
-	c, err := tls.Dial(network, addr, config)
+	c, err := tls.DialWithDialer(&net.Dialer{Timeout: handshakeTimeout}, network, addr, config)
 	if err != nil {
 		return nil, err
 	}
@@ -240,7 +254,7 @@ func (c *Conn) body() io.Reader {
 
 // SetDeadline sets the read and write deadlines associated with the connection.
 func (c *Conn) SetDeadline(t time.Time) error {
-	if c.close {
+	if c.isClosed() {
 		return ProtocolError("connection closed")
 	}
 	conn, ok := c.conn.(deadlineConn)
@@ -252,7 +266,7 @@ func (c *Conn) SetDeadline(t time.Time) error {
 
 // SetReadDeadline sets the read deadline associated with the connection.
 func (c *Conn) SetReadDeadline(t time.Time) error {
-	if c.close {
+	if c.isClosed() {
 		return ProtocolError("connection closed")
 	}
 	conn, ok := c.conn.(deadlineConn)
@@ -264,7 +278,7 @@ func (c *Conn) SetReadDeadline(t time.Time) error {
 
 // SetWriteDeadline sets the write deadline associated with the connection.
 func (c *Conn) SetWriteDeadline(t time.Time) error {
-	if c.close {
+	if c.isClosed() {
 		return ProtocolError("connection closed")
 	}
 	conn, ok := c.conn.(deadlineConn)
@@ -313,7 +327,7 @@ func (c *Conn) Authenticate(username, password string) error {
 // response line must match it. 1 digit expectCodes only check the first
 // digit of the status code, etc.
 func (c *Conn) cmd(expectCode uint, format string, args ...interface{}) (code uint, line string, err error) {
-	if c.close {
+	if c.isClosed() {
 		return 0, "", ProtocolError("connection closed")
 	}
 	if c.br != nil {
@@ -480,23 +494,6 @@ func ParseOverviewLine(line string) (MessageOverview, error) {
 	return overview, nil
 }
 
-// OverviewReaderCompressed is like OverviewReader but requests compressed
-// overview data via the unstandardized XZVER command. It supports the
-// yEnc-framed deflate variant documented by Astraweb and the binary
-// zlib-stream variant used by Diablo-based servers.
-// The returned reader yields the decompressed body - including the terminating
-// "." line - so the contract matches the uncompressed variant exactly.
-func (c *Conn) OverviewReaderCompressed(begin, end int) (*bufio.Reader, error) {
-	if _, _, err := c.cmd(224, "XZVER %d-%d", begin, end); err != nil {
-		return nil, err
-	}
-	reader, err := newCompressedOverviewReader(c.r)
-	if err != nil {
-		return nil, err
-	}
-	return bufio.NewReaderSize(reader, 128*1024), nil
-}
-
 // Overview returns a reader for overviews of all messages in the current group with message number between
 // begin and end, inclusive.
 func (c *Conn) OverviewReader(begin, end int) (*bufio.Reader, error) {
@@ -605,6 +602,7 @@ func (c *Conn) Group(group string) (number, low, high int, err error) {
 		n[i] = c
 	}
 	number, low, high = n[0], n[1], n[2]
+	c.group = group
 	return
 }
 
@@ -765,26 +763,31 @@ func (c *Conn) IHave(a *Article) error {
 }
 
 // Quit sends the QUIT command and closes the connection to the server.
+//
+// Quit never reads: it may be called from another goroutine while a read is in progress
+// (e.g. to drop a connection that hangs), and reading the QUIT answer with the same
+// buffered reader is a data race that crashed with "slice bounds out of range". The read
+// in progress ends with an error once the connection is closed.
 func (c *Conn) Quit() error {
-	c.r.Discard(c.r.Buffered())
-	_, _, err := c.cmd(0, "QUIT")
-	c.conn.Close()
-	c.close = true
+	if !atomic.CompareAndSwapInt32(&c.closed, 0, 1) {
+		return nil // already closed
+	}
+	if d, ok := c.conn.(deadlineConn); ok {
+		d.SetWriteDeadline(time.Now().Add(quitWriteTimeout)) // a full send buffer must not block
+	}
+	_, err := io.WriteString(c.conn, "QUIT\r\n")
+	if cerr := c.conn.Close(); err == nil {
+		err = cerr
+	}
 	return err
 }
 
-// CloseConn sends the QUIT command without waiting for the reply and closes
-// the connection to the server. Unlike Quit it performs no reads on the
-// shared buffered reader, so it is safe to call while another goroutine
-// still has a read in flight on this connection (e.g. when abandoning a
-// stalled overview transfer) - the parked read simply fails once the socket
-// closes, instead of corrupting the bufio.Reader with concurrent use.
-func (c *Conn) CloseConn() error {
-	if c.conn == nil {
-		return nil
-	}
-	_, _ = fmt.Fprintf(c.conn, "QUIT\r\n")
-	return c.conn.Close()
+// quitWriteTimeout bounds how long Quit may block on a connection whose send buffer is full.
+const quitWriteTimeout = 2 * time.Second
+
+// isClosed reports whether Quit was called.
+func (c *Conn) isClosed() bool {
+	return atomic.LoadInt32(&c.closed) == 1
 }
 
 // Functions after this point are mostly copy-pasted from http

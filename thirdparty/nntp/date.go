@@ -6,8 +6,11 @@
 // library package.
 package nntp
 
-import "errors"
-import "time"
+import (
+	"errors"
+	"strings"
+	"time"
+)
 
 // Layouts suitable for passing to time.Parse.
 // These are tried in order.
@@ -38,6 +41,11 @@ func init() {
 }
 
 func parseDate(date string) (time.Time, error) {
+	// "-0800 (UTC)": a trailing comment would make time.Parse prefer the zone name over
+	// the numeric offset; the offset is authoritative, so drop the comment
+	if i := strings.LastIndex(date, " ("); i > 0 && strings.HasSuffix(date, ")") {
+		date = date[:i]
+	}
 	for _, layout := range dateLayouts {
 		t, err := time.Parse(layout, date)
 		if err == nil {
