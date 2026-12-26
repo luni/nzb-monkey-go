@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sync/atomic"
+	"time"
 
 	"github.com/Tensai75/nntpPool"
 )
@@ -140,8 +141,24 @@ func (ds *DirectSearch) SwitchToGroup(group string) error {
 	}
 	defer ds.pool.Put(conn)
 
+	timeout := time.Duration(ds.config.OverviewTimeout) * time.Second
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		conn.Close()
+		return err
+	}
+	stop := closeOnCancel(ds.ctx, conn)
 	_, first, last, err := conn.Group(group)
+	stop()
 	if err != nil {
+		conn.SetDeadline(time.Now())
+		conn.Close()
+		return err
+	}
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		conn.Close()
 		return err
 	}
 

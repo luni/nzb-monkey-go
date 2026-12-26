@@ -10,6 +10,7 @@
 - directsearch: harden fast scanning against cancellation stalls, permanently unavailable connections and probe retries that must not affect scan coverage
 - directsearch: ignore implausibly spread or date-inconsistent partial posts when narrowing later groups, and reject impossible file/segment counters during fast-scan completion detection
 - directsearch: split repeatedly failing fast-scan ranges into smaller pieces before dropping coverage, so one broken compressed or backend response does not make a post look incomplete
+- nntpDirectSearch: bound the initial GROUP selection and discard the connection when it fails, matching the timeout handling of later scan commands
 
 #### v0.4.1
 
