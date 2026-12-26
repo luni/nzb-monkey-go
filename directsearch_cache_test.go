@@ -38,6 +38,13 @@ type fakeNNTPServer struct {
 	overRanges  atomic.Int64
 	overLog     chan string
 	overHandler func(first, last int) []string
+	// xhdr counters and log exercise the subject/date reads of the fast scanner
+	xhdrSubjectRequests atomic.Int64
+	xhdrDateRequests    atomic.Int64
+	xhdrLog             chan string
+	// xfeature enables XFEATURE COMPRESS GZIP TERMINATOR compression
+	xfeature         atomic.Bool
+	xfeatureRequests atomic.Int64
 	// xzver reports whether the server answers XZVER. xzverFormat selects
 	// the wire dialect sent when it does.
 	xzver       atomic.Bool
@@ -67,6 +74,7 @@ func newFakeNNTPServer(t *testing.T, overHandler func(first, last int) []string)
 		listener:    listener,
 		overLog:     make(chan string, 100),
 		overHandler: overHandler,
+		xhdrLog:     make(chan string, 100),
 	}
 	s.groupLow.Store(1)
 	s.groupHigh.Store(100000)
@@ -100,6 +108,7 @@ func (s *fakeNNTPServer) handleConn(conn net.Conn) {
 	}
 	scanner := bufio.NewScanner(conn)
 	groupSelected := false
+	compressed := false
 	for scanner.Scan() {
 		cmd := strings.TrimSpace(scanner.Text())
 		upper := strings.ToUpper(cmd)
@@ -122,9 +131,58 @@ func (s *fakeNNTPServer) handleConn(conn net.Conn) {
 			fmt.Fprintf(conn, "111 %s\r\n", time.Now().UTC().Format("20060102150405"))
 		case strings.HasPrefix(upper, "CAPABILITIES"):
 			fmt.Fprintf(conn, "101 capabilities\r\n.\r\n")
+		case strings.HasPrefix(upper, "XFEATURE COMPRESS GZIP"):
+			s.xfeatureRequests.Add(1)
+			if !s.xfeature.Load() {
+				fmt.Fprintf(conn, "500 compression unsupported\r\n")
+				continue
+			}
+			compressed = true
+			fmt.Fprintf(conn, "290 compression enabled\r\n")
 		case strings.HasPrefix(upper, "GROUP"):
 			groupSelected = true
 			fmt.Fprintf(conn, "211 1000 %d %d %s\r\n", s.groupLow.Load(), s.groupHigh.Load(), strings.TrimSpace(cmd[5:]))
+		case strings.HasPrefix(upper, "XHDR "):
+			if !groupSelected {
+				fmt.Fprintf(conn, "412 No Group Selected\r\n")
+				continue
+			}
+			parts := strings.Fields(cmd)
+			if len(parts) < 3 {
+				fmt.Fprintf(conn, "502 error\r\n")
+				continue
+			}
+			rangeParts := strings.SplitN(parts[2], "-", 2)
+			first, _ := strconv.Atoi(rangeParts[0])
+			last := first
+			if len(rangeParts) == 2 {
+				last, _ = strconv.Atoi(rangeParts[1])
+			}
+			if strings.EqualFold(parts[1], "Subject") {
+				s.xhdrSubjectRequests.Add(1)
+			} else if strings.EqualFold(parts[1], "Date") {
+				s.xhdrDateRequests.Add(1)
+			}
+			select {
+			case s.xhdrLog <- parts[1] + " " + parts[2]:
+			default:
+			}
+			field := 1
+			if strings.EqualFold(parts[1], "Date") {
+				field = 3
+			}
+			var rows []string
+			for _, line := range s.overHandler(first, last) {
+				fields := strings.Split(line, "\t")
+				if len(fields) > field {
+					rows = append(rows, fields[0]+" "+fields[field])
+				}
+			}
+			status := "221 " + parts[1] + " follows"
+			if compressed {
+				status += " [COMPRESS=GZIP]"
+			}
+			writeFakeNNTPMultiline(conn, compressed, status, rows)
 		case strings.HasPrefix(upper, "XZVER "):
 			s.xzverCalls.Add(1)
 			if !groupSelected {
@@ -184,11 +242,11 @@ func (s *fakeNNTPServer) handleConn(conn net.Conn) {
 				responder(conn, first, last)
 				continue
 			}
-			fmt.Fprintf(conn, "224 overview follows\r\n")
-			for _, line := range s.overHandler(first, last) {
-				fmt.Fprintf(conn, "%s\r\n", line)
+			status := "224 overview follows"
+			if compressed {
+				status += " [COMPRESS=GZIP]"
 			}
-			fmt.Fprintf(conn, ".\r\n")
+			writeFakeNNTPMultiline(conn, compressed, status, s.overHandler(first, last))
 		case strings.HasPrefix(upper, "QUIT"):
 			fmt.Fprintf(conn, "205 bye\r\n")
 			return
@@ -196,6 +254,26 @@ func (s *fakeNNTPServer) handleConn(conn net.Conn) {
 			fmt.Fprintf(conn, "502 unsupported\r\n")
 		}
 	}
+}
+
+// writeFakeNNTPMultiline writes a plain or XFEATURE-compressed multi-line
+// response. Compressed responses carry the terminating dot inside one finished
+// zlib stream, as they do with COMPRESS GZIP TERMINATOR.
+func writeFakeNNTPMultiline(w io.Writer, compressed bool, status string, lines []string) {
+	fmt.Fprintf(w, "%s\r\n", status)
+	if !compressed {
+		for _, line := range lines {
+			fmt.Fprintf(w, "%s\r\n", line)
+		}
+		fmt.Fprintf(w, ".\r\n")
+		return
+	}
+	zw := zlib.NewWriter(w)
+	for _, line := range lines {
+		fmt.Fprintf(zw, "%s\r\n", line)
+	}
+	fmt.Fprintf(zw, ".\r\n")
+	zw.Close()
 }
 
 func writeFakeDiabloXZVER(w io.Writer, lines []string) {
@@ -1331,5 +1409,22 @@ func TestScanGzLinesRejectsOversizedObjects(t *testing.T) {
 	// too many bytes: few lines but huge ones (line cap is 1 MiB, so use 900 KiB lines)
 	if _, err := scan.scanGzLines(bytes.NewReader(gzipData(100, 900*1024))); err == nil {
 		t.Fatal("expected byte-size overflow to be rejected")
+	}
+}
+
+func TestNormalizedScanContainsNonASCIIOnlyHeader(t *testing.T) {
+	ms := newCachedScan(context.Background(), nil, "alt.binaries.test", nil, "", "", 0, "日本語", 0, 0, 0, false, nil)
+	if !ms.normalizedScanContains("1\t日本語-file.rar\tposter") {
+		t.Fatal("exact non-ASCII subject did not match")
+	}
+	if ms.normalizedScanContains("noise only") {
+		t.Fatal("non-ASCII-only header matched unrelated noise")
+	}
+}
+
+func TestNormalizedScanContainsEntityEscapedSubject(t *testing.T) {
+	ms := newCachedScan(context.Background(), nil, "alt.binaries.test", nil, "", "", 0, "A&B", 0, 0, 0, false, nil)
+	if !ms.normalizedScanContains("A&amp;B-file.rar") {
+		t.Fatal("entity-escaped subject did not match")
 	}
 }

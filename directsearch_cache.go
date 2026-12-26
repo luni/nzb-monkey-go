@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"compress/gzip"
 	"context"
 	"crypto/sha256"
@@ -17,6 +18,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Tensai75/nntp"
 	"github.com/Tensai75/nntpDirectSearch"
@@ -85,7 +87,8 @@ type cachedScan struct {
 	groupKey       string
 	ttl            time.Duration
 	header         string
-	headerLower    string
+	headerNorm     []byte
+	headerRawLower []byte
 	connections    uint
 	retries        uint
 	timeout        time.Duration
@@ -133,7 +136,8 @@ func newCachedScan(ctx context.Context, pool nntpPool.ConnectionPool, group stri
 		groupKey:       groupKey,
 		ttl:            ttl,
 		header:         header,
-		headerLower:    strings.ToLower(header),
+		headerNorm:     nntpDirectSearch.NormalizeHeader([]byte(header), nil),
+		headerRawLower: bytes.ToLower([]byte(header)),
 		connections:    connections,
 		retries:        retries,
 		timeout:        time.Duration(timeoutSeconds) * time.Second,
@@ -163,6 +167,36 @@ func (ms *cachedScan) countMessage() {
 	ms.iteration()
 }
 
+// normalizedContains matches headers and subjects after the same normalization
+// used by nntpDirectSearch: ASCII lower case, non-ASCII bytes dropped and
+// whitespace collapsed.
+func normalizedContains(text string, needle []byte) bool {
+	return len(needle) > 0 && bytes.Contains(nntpDirectSearch.NormalizeHeader([]byte(text), nil), needle)
+}
+
+func (ms *cachedScan) normalizedScanContainsRaw(text string) bool {
+	if len(ms.headerNorm) > 0 {
+		return normalizedContains(text, ms.headerNorm)
+	}
+	if len(ms.headerRawLower) == 0 {
+		return true // preserve strings.Contains(text, "") for an empty header
+	}
+	return bytes.Contains(bytes.ToLower([]byte(text)), ms.headerRawLower)
+}
+
+// normalizedScanContains is normalizedContains with the original Unicode-aware
+// lowercase match as fallback for headers that normalize to nothing. Entity-
+// escaped or invalid UTF-8 text gets the same cleanup as the line parser.
+func (ms *cachedScan) normalizedScanContains(text string) bool {
+	if ms.normalizedScanContainsRaw(text) {
+		return true
+	}
+	if !strings.Contains(text, "&") && utf8.ValidString(text) {
+		return false
+	}
+	return ms.normalizedScanContainsRaw(html.UnescapeString(strings.ToValidUTF8(text, "")))
+}
+
 // lineScanner mirrors nntpDirectSearch's message processing: parse the
 // overview line, match the subject and collect results per release.
 func (ms *cachedScan) lineScanner() {
@@ -174,7 +208,7 @@ func (ms *cachedScan) lineScanner() {
 			continue
 		}
 		subject := html.UnescapeString(strings.ToValidUTF8(overview.Subject, ""))
-		if strings.Contains(strings.ToLower(subject), ms.headerLower) {
+		if ms.normalizedScanContains(subject) {
 			if parsed, err := subjectparser.Parse(subject); err == nil {
 				ms.addResult(overview, parsed)
 				ms.matchedLinesMutex.Lock()
@@ -231,7 +265,7 @@ func (ms *cachedScan) addResult(overview nntp.MessageOverview, subject subjectpa
 // dispatchLine applies the same cheap pre-filter the library uses before the
 // expensive parse: only lines containing the needle reach the line scanners.
 func (ms *cachedScan) dispatchLine(line string) {
-	if strings.Contains(strings.ToLower(line), ms.headerLower) {
+	if ms.normalizedScanContains(line) {
 		select {
 		case <-ms.ctx.Done():
 		case ms.linesChan <- line:
@@ -766,11 +800,29 @@ func (ms *cachedScan) collectResults() []*nzbparser.Nzb {
 // can still propagate into the scanned window after the first search.
 const resultTTL = 24 * time.Hour
 
+// maxResultObjectSize bounds decompressed exact-result objects. Even very large
+// posts are far below this; the cap prevents a corrupt cache object from
+// expanding without bound.
+const maxResultObjectSize = 64 << 20
+
+// resultCacheMode separates outcomes whose completeness depends on scanner
+// behavior. In particular a fast scan with stop_when_complete can contain only
+// the first complete post and must not satisfy a later full classic scan.
+func resultCacheMode() string {
+	if !conf.Directsearch.FastScan {
+		return "classic"
+	}
+	if conf.Directsearch.StopWhenComplete {
+		return "fast-stop"
+	}
+	return "fast-full"
+}
+
 // resultName derives the deterministic result object name for one search:
-// a 16-hex sha256 prefix over header + date window. The object lives in the
-// namespace's results directory, so server and group are already covered.
+// a 16-hex sha256 prefix over scanner mode + header + date window. The object
+// lives in the namespace's results directory, so server and group are covered.
 func resultName(header string) string {
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%d|%d", strings.ToLower(header), startDate, endDate)))
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d|%d", resultCacheMode(), strings.ToLower(header), startDate, endDate)))
 	return fmt.Sprintf("r%s.res.gz", hex.EncodeToString(sum[:])[:16])
 }
 
@@ -794,9 +846,13 @@ func lookupSearchResult(backend cacheBackend, serverKey, group, header string) (
 		Log.Warn("Result cache: failed to read result object: %v", err)
 		return false, nil, false
 	}
-	content, err := io.ReadAll(gz)
+	content, err := io.ReadAll(io.LimitReader(gz, maxResultObjectSize+1))
 	if err != nil {
 		Log.Warn("Result cache: failed to read result object: %v", err)
+		return false, nil, false
+	}
+	if len(content) > maxResultObjectSize {
+		Log.Warn("Result cache: result object exceeds %d bytes", maxResultObjectSize)
 		return false, nil, false
 	}
 	text := string(content)
@@ -804,6 +860,10 @@ func lookupSearchResult(backend cacheBackend, serverKey, group, header string) (
 		lines = strings.Split(rest, "\n")
 		if len(lines) > 0 && lines[len(lines)-1] == "" {
 			lines = lines[:len(lines)-1]
+		}
+		if len(lines) == 0 {
+			Log.Warn("Result cache: hit object contains no overview lines")
+			return false, nil, false
 		}
 		return true, lines, true
 	}
@@ -839,6 +899,12 @@ func (ms *cachedScan) storeResult() {
 	ms.matchedLinesMutex.Lock()
 	lines := append([]string(nil), ms.matchedLines...)
 	ms.matchedLinesMutex.Unlock()
+	storeSearchResult(ms.backend, ms.serverKey, ms.groupKey, ms.header, lines)
+}
+
+// storeSearchResult writes one exact-search outcome to the result cache. The
+// payload format is shared by the cached overview scanner and the fast scanner.
+func storeSearchResult(backend cacheBackend, serverKey, groupKey, header string, lines []string) {
 	var payload strings.Builder
 	if len(lines) == 0 {
 		payload.WriteString("miss\n")
@@ -849,7 +915,7 @@ func (ms *cachedScan) storeResult() {
 			payload.WriteString("\n")
 		}
 	}
-	tmp, err := os.CreateTemp(ms.backend.stagingDir(), ".fetch-*.tmp")
+	tmp, err := os.CreateTemp(backend.stagingDir(), ".fetch-*.tmp")
 	if err != nil {
 		Log.Warn("Result cache: failed to stage result object: %v", err)
 		return
@@ -873,7 +939,7 @@ func (ms *cachedScan) storeResult() {
 		Log.Warn("Result cache: failed to write result object: %v", err)
 		return
 	}
-	if err := ms.backend.publishNamed(context.Background(), ms.serverKey, ms.groupKey, resultName(ms.header), tmp.Name()); err != nil {
+	if err := backend.publishNamed(context.Background(), serverKey, groupKey, resultName(header), tmp.Name()); err != nil {
 		Log.Warn("Result cache: failed to publish result object: %v", err)
 	}
 }

@@ -352,7 +352,10 @@ func searchInGroup(group string, server *UsenetServer) ([]*nzbparser.Nzb, error)
 				return nil, nil
 			}
 			Log.Info("Result cache: this exact search already ran - serving %d cached result(s)", len(lines))
-			return replayMatchedLines(group, args.Header, lines), nil
+			if nzbs := replayMatchedLines(group, args.Header, lines); len(nzbs) > 0 {
+				return nzbs, nil
+			}
+			Log.Warn("Result cache: cached hit lines did not produce a result - scanning again")
 		}
 	}
 
@@ -543,16 +546,23 @@ func scanForHeader(group string, boundaries nntpDirectSearch.BoundariesScannerRe
 		return nzbFiles, stats, scanErr
 	}
 	if conf.Directsearch.Cache && cacheStore != nil {
-		// cache_size is a local-disk limit only - S3 storage is bounded by
-		// cache_ttl alone
-		var maxBytes int64
-		if _, isLocal := cacheStore.(*localCacheBackend); isLocal {
-			maxBytes = int64(conf.Directsearch.CacheSize) * 1024 * 1024
-		}
-		maintainCache(context.Background(), cacheStore, cacheTTLDuration, maxBytes)
+		maintainDirectsearchCache()
 	}
 
 	return nzbFiles, stats, nil
+}
+
+// maintainDirectsearchCache applies the configured local cache size limit and
+// TTL after a scan. S3 storage is bounded by cache_ttl alone.
+func maintainDirectsearchCache() {
+	if cacheStore == nil {
+		return
+	}
+	var maxBytes int64
+	if _, isLocal := cacheStore.(*localCacheBackend); isLocal {
+		maxBytes = int64(conf.Directsearch.CacheSize) * 1024 * 1024
+	}
+	maintainCache(context.Background(), cacheStore, cacheTTLDuration, maxBytes)
 }
 
 func measurePeakRates(ctx context.Context, ticker *time.Ticker, getLinesRead func() uint64, getBytesRead func() uint64, peakMessagesPerSecond *uint64, peakBytesPerSecond *uint64) {
