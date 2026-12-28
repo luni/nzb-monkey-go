@@ -207,19 +207,19 @@ func parseDateCacheMeta(line string) dateCacheMeta {
 		if !ok {
 			continue
 		}
-		n, err := strconv.ParseInt(value, 10, 64)
-		if err != nil || n < 0 || int64(int(n)) != n {
+		n, err := strconv.Atoi(value)
+		if err != nil || n < 0 {
 			continue
 		}
 		switch key {
 		case "first":
-			meta.first = int(n)
+			meta.first = n
 			meta.valid = true
 		case "last":
-			meta.last = int(n)
+			meta.last = n
 			meta.valid = true
 		case "updated":
-			meta.updated = n
+			meta.updated = int64(n)
 		}
 	}
 	return meta
