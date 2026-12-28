@@ -511,17 +511,19 @@ func (cp *connectionPool) closeConn(conn *NNTPConn, cut bool) {
 	cp.conns--
 	if !cut {
 		cp.connAttempts--
+		conns, limit := cp.conns, cp.serverLimit
 		cp.connsMutex.Unlock()
 		conn.Close()
-		cp.debug(fmt.Sprintf("connection closed (%v of %v connections available)", cp.conns, cp.serverLimit))
+		cp.debug(fmt.Sprintf("connection closed (%v of %v connections available)", conns, limit))
 		return
 	}
 	// An abruptly closed connection keeps counting on the server for a moment:
 	// its dial slot is only released by releaseCut after abortGrace.
 	cp.lastCut = time.Now()
+	conns, limit := cp.conns, cp.serverLimit
 	cp.connsMutex.Unlock()
 	conn.Close()
-	cp.debug(fmt.Sprintf("connection cut (%v of %v connections available)", cp.conns, cp.serverLimit))
+	cp.debug(fmt.Sprintf("connection cut (%v of %v connections available)", conns, limit))
 	time.AfterFunc(cp.abortGrace, cp.releaseCut)
 }
 
