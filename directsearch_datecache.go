@@ -208,7 +208,7 @@ func parseDateCacheMeta(line string) dateCacheMeta {
 			continue
 		}
 		n, err := strconv.ParseInt(value, 10, 64)
-		if err != nil {
+		if err != nil || n < 0 || int64(int(n)) != n {
 			continue
 		}
 		switch key {
