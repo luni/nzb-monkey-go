@@ -286,5 +286,14 @@ cache_s3_secret_key = ""
 # Use path-style bucket addressing (required for garage/seaweedfs and most
 # S3-compatible storage; AWS S3 also accepts it)
 cache_s3_path_style = true
+# Remember verified article positions per server/group for the fast date
+# lookup (default = true; independent of the overview/result cache)
+date_cache = true
+# Optional path for the date cache (default = the normal cache base directory,
+# subdirectory "datecache")
+date_cache_path = ""
+# Maximum size of the date cache in MB (default = 1); oldest group files are
+# removed first
+date_cache_size = 1
 `, "\n")
 }

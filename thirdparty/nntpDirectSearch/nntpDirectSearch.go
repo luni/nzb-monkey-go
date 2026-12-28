@@ -174,6 +174,11 @@ func (ds *DirectSearch) SwitchToGroup(group string) error {
 	return nil
 }
 
+// GroupRange returns the first and last article numbers of the selected group.
+func (ds *DirectSearch) GroupRange() (uint, uint) {
+	return ds.groupFirstArticle, ds.groupLastArticle
+}
+
 // GetLinesRead returns the total number of overview lines processed by the
 // active message scanner.
 func (ds *DirectSearch) GetLinesRead() uint64 {

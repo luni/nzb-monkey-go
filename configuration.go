@@ -140,6 +140,9 @@ type DirectSearch struct {
 	CacheS3AccessKey           string `ini:"cache_s3_access_key"`
 	CacheS3SecretKey           string `ini:"cache_s3_secret_key"`
 	CacheS3PathStyle           bool   `ini:"cache_s3_path_style"`
+	DateCache                  bool   `ini:"date_cache"`
+	DateCachePath              string `ini:"date_cache_path"`
+	DateCacheSize              int    `ini:"date_cache_size"`
 	// Servers lists additional usenet servers in fallback order. It is
 	// populated by the sabnzbd.ini import (all enabled servers by priority)
 	// and cannot be configured directly; without it the flat fields above
@@ -214,6 +217,9 @@ func loadConfig() {
 			CacheS3AccessKey:           "",
 			CacheS3SecretKey:           "",
 			CacheS3PathStyle:           true,
+			DateCache:                  true,
+			DateCachePath:              "",
+			DateCacheSize:              1,
 		},
 		Sabnzbd: SABnzbd{
 			UseServerCreds: true,

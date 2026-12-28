@@ -20,6 +20,10 @@
 - nntp: drop a duplicated Adler-32 stream checksum that some servers append after compressed answers (would corrupt the next response), and treat a connection closed before the greeting as a refusal - not a failure - when other connections are already open (both quirks documented by nzblnk-turbo)
 - nntp: hand-parse the usual overview date form instead of trying 48 layouts per line - about 60x faster on the common forms, ~20x overall on a large read (nzblnk-turbo)
 - directsearch: the fast scan orders its remaining chunks around the first hit of the scan itself, not only around probe hits - fewer chunks read until a post completes (nzblnk-turbo)
+- directsearch: fast-scan date lookup is now continuous (algorithm adapted from nzblnk-turbo): single-article probes refine the date brackets in place with 5-article median end checks and duplicated slow probes, replacing the round-based boundary scan
+- directsearch: scans now overlap pending date lookups - a group's scan starts once its window is verified and provably the smallest, while lookups still running yield connections to the scanner
+- directsearch: persistent per-server/group date-point cache for the fast scanner (`date_cache`, `date_cache_path`, `date_cache_size` in section DIRECTSEARCH, on by default); cached points seed probe placement, are re-verified on the server, and groups whose article numbering was reset are detected automatically
+- directsearch: narrowing lookups for later groups after an incomplete post now run in the background instead of blocking the scan
 
 #### v0.4.1
 

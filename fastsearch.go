@@ -1,15 +1,17 @@
 package main
 
 // The fast direct search (fast_scan = true): the search window of all groups is
-// looked up in parallel, the group with the fewest articles is searched first,
-// outward from the date in the link, and a complete post can end the search.
-// If a post is incomplete, later groups are narrowed to its time span.
+// looked up in the background, the smallest sufficiently certain window is
+// searched first, outward from the date in the link, and a complete post can
+// end the search. If a post is incomplete, later groups are narrowed to its
+// time span.
 
 import (
 	"context"
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Tensai75/nntpDirectSearch"
@@ -37,13 +39,336 @@ type fastPlan struct {
 	err                 error
 }
 
-func (p *fastPlan) size() uint { return p.last - p.first + 1 }
+func (p *fastPlan) size() uint {
+	if p.last < p.first { // inverted brackets from severely wrong article dates
+		return 0
+	}
+	return p.last - p.first + 1
+}
 
-func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConfig, name string) error {
+// interpolateCenter places the scan start between the bracket ends by their
+// dates: the lookup stops up to a tolerance away from the target, so starting
+// at Low would start up to that much early.
+func interpolateCenter(b nntpDirectSearch.FastBoundary) uint {
+	if b.LowDate.IsZero() || b.HighDate.IsZero() || !b.HighDate.After(b.LowDate) || b.High <= b.Low ||
+		b.Target.Before(b.LowDate) || b.Target.After(b.HighDate) {
+		return b.Low
+	}
+	f := float64(b.Target.Sub(b.LowDate)) / float64(b.HighDate.Sub(b.LowDate))
+	return b.Low + uint(f*float64(b.High-b.Low))
+}
+
+type fastNarrowResult struct {
+	first, last, center uint
+	err                 error
+}
+
+// fastPlanner owns all background date lookups for one fast search. The same
+// wait group tracks lookup goroutines and late probes, so cache writes cannot
+// race shutdown.
+type fastPlanner struct {
+	ctx           context.Context
+	cfg           nntpDirectSearch.DirectSearchConfig
+	targets       []time.Time // start, end, center
+	dateCache     *directsearchDateCache
+	logForwarders *sync.WaitGroup
+	plans         []*fastPlan
+	ready         []chan struct{}
+	order         []int
+	cacheOrder    bool
+	lower         map[string]int
+	lowerMu       sync.Mutex
+	changed       chan struct{}
+	lookupCap     atomic.Int32
+	wg            sync.WaitGroup
+	narrowed      []chan fastNarrowResult
+}
+
+func newFastPlanner(ctx context.Context, cfg nntpDirectSearch.DirectSearchConfig, targets []time.Time, dateCache *directsearchDateCache, logForwarders *sync.WaitGroup) *fastPlanner {
+	p := &fastPlanner{
+		ctx:           ctx,
+		cfg:           cfg,
+		targets:       targets,
+		dateCache:     dateCache,
+		logForwarders: logForwarders,
+		lower:         map[string]int{},
+		changed:       make(chan struct{}, 1),
+	}
+	for i, group := range args.Groups {
+		p.plans = append(p.plans, &fastPlan{group: group})
+		p.ready = append(p.ready, make(chan struct{}))
+		p.order = append(p.order, i)
+		p.narrowed = append(p.narrowed, nil)
+	}
+	if !conf.Directsearch.FirstGroupOnly && p.cachedOrder() {
+		p.cacheOrder = true
+	}
+	return p
+}
+
+// cachedOrder estimates every group's window from the date cache and sorts the
+// initial order by it. The estimate is used only for ordering; every group's
+// scan bounds are still verified by its date lookup.
+func (p *fastPlanner) cachedOrder() bool {
+	if p.dateCache == nil || len(p.order) == 0 {
+		return false
+	}
+	estimates := make(map[int]int, len(p.order))
+	for _, i := range p.order {
+		first, last, ok := p.dateCache.estimateWindow(args.Groups[i], p.targets[0], p.targets[1])
+		if !ok {
+			return false
+		}
+		estimates[i] = last - first + 1
+	}
+	sort.SliceStable(p.order, func(a, b int) bool { return estimates[p.order[a]] < estimates[p.order[b]] })
+	if len(p.order) > 1 {
+		for _, i := range p.order {
+			Log.Info("Search order from the date cache: %s (~%s articles)", args.Groups[i], FormatNumberWithApostrophe(uint(estimates[i])))
+		}
+	}
+	return true
+}
+
+// start begins the date lookup of every group at once.
+func (p *fastPlanner) start() {
+	for i, group := range args.Groups {
+		p.startLookup(i, group)
+	}
+}
+
+func (p *fastPlanner) startLookup(i int, group string) {
+	p.wg.Add(1)
+	go func() {
+		defer p.wg.Done()
+		defer p.signal()
+		defer close(p.ready[i])
+		plan := p.plans[i]
+		var err error
+		plan.ds, err = nntpDirectSearch.New(pool, p.ctx)
+		if err != nil {
+			plan.err = err
+			return
+		}
+		p.logForwarders.Go(func() { forwardDirectSearchLog(p.ctx, plan.ds) })
+		if err = plan.ds.SetConfig(p.cfg); err != nil {
+			plan.err = err
+			return
+		}
+		if err = plan.ds.SwitchToGroup(group); err != nil {
+			plan.err = err
+			return
+		}
+		first, last := plan.ds.GroupRange()
+		var stats nntpDirectSearch.FastDateStats
+		res, err := plan.ds.FastBoundariesWithOptions(p.targets, nntpDirectSearch.FastDateOptions{
+			Workers:   int(p.cfg.Connections),
+			Tolerance: fastBoundaryTolerance(),
+			Cache:     p.dateCache.groupCache(group, int(first), int(last)),
+			Cap:       &p.lookupCap,
+			Late:      &p.wg,
+			Stats:     &stats,
+			Window: func(mn, _ int) {
+				p.lowerMu.Lock()
+				p.lower[group] = mn
+				p.lowerMu.Unlock()
+				p.signal()
+			},
+		})
+		if err != nil {
+			plan.err = fmt.Errorf("date lookup failed: %v", err)
+			return
+		}
+		plan.first, plan.last, plan.center = res[0].Low, res[1].High, interpolateCenter(res[2])
+		Log.Debug("Date lookup in '%s': %d probes (%d checks, %d map)", group, stats.Probes, stats.Checks, stats.Map)
+	}()
+}
+
+func (p *fastPlanner) signal() {
+	select {
+	case p.changed <- struct{}{}:
+	default:
+	}
+}
+
+func (p *fastPlanner) isReady(i int) bool {
+	select {
+	case <-p.ready[i]:
+		return true
+	default:
+		return false
+	}
+}
+
+func (p *fastPlanner) planOf(i int) (*fastPlan, error) {
+	select {
+	case <-p.ready[i]:
+		return p.plans[i], nil
+	case <-p.ctx.Done():
+		return nil, p.ctx.Err()
+	}
+}
+
+// pick returns the group of rest with the smallest window as soon as that is
+// certain: its lookup is done and every lookup still running already knows its
+// window is larger. The search starts there while the others go on.
+func (p *fastPlanner) pick(rest []int) (int, error) {
+	for {
+		best := -1
+		for _, j := range rest {
+			if !p.isReady(j) {
+				continue
+			}
+			if p.plans[j].err != nil {
+				return j, nil
+			}
+			if best < 0 || p.plans[j].size() < p.plans[best].size() {
+				best = j
+			}
+		}
+		if best >= 0 {
+			size, pending, ok := int64(p.plans[best].size()), 0, true
+			p.lowerMu.Lock()
+			for _, j := range rest {
+				if j == best || p.isReady(j) {
+					continue
+				}
+				pending++
+				if mn, has := p.lower[args.Groups[j]]; !has || int64(mn) <= size {
+					ok = false
+				}
+			}
+			p.lowerMu.Unlock()
+			if ok {
+				if pending > 0 {
+					Log.Info("Search order: %s next (%s articles); %d more still being looked up, all larger",
+						args.Groups[best], FormatNumberWithApostrophe(p.plans[best].size()), pending)
+				}
+				return best, nil
+			}
+		}
+		select {
+		case <-p.changed:
+		case <-p.ctx.Done():
+			return -1, p.ctx.Err()
+		}
+	}
+}
+
+// startNarrowing looks up the post's narrower time span for all groups in
+// indices at once, in the background. Each lookup selects the group on a
+// DirectSearch of its own, so it does not wait for the initial lookup of the
+// group: while the next group is scanned, every remaining window narrows.
+func (p *fastPlanner) startNarrowing(span []int64, indices []int) {
+	if span == nil {
+		return
+	}
+	from := time.Unix(span[0], 0).Add(-narrowMargin)
+	to := time.Unix(span[1], 0).Add(narrowMargin)
+	center := time.Unix(span[0], 0)
+	workers := max(2, int(p.cfg.Connections)/4/max(1, len(indices)))
+	for _, i := range indices {
+		if p.narrowed[i] != nil {
+			continue
+		}
+		if p.isReady(i) && p.plans[i].err != nil {
+			continue // the group cannot be searched anyway
+		}
+		group := args.Groups[i]
+		ch := make(chan fastNarrowResult, 1)
+		p.narrowed[i] = ch
+		p.wg.Add(1)
+		go func() {
+			defer p.wg.Done()
+			ds, err := nntpDirectSearch.New(pool, p.ctx)
+			if err != nil {
+				ch <- fastNarrowResult{err: err}
+				return
+			}
+			p.logForwarders.Go(func() { forwardDirectSearchLog(p.ctx, ds) })
+			if err = ds.SetConfig(p.cfg); err != nil {
+				ch <- fastNarrowResult{err: err}
+				return
+			}
+			if err = ds.SwitchToGroup(group); err != nil {
+				ch <- fastNarrowResult{err: err}
+				return
+			}
+			first, last := ds.GroupRange()
+			res, err := ds.FastBoundariesWithOptions([]time.Time{from, to, center}, nntpDirectSearch.FastDateOptions{
+				Workers:   workers,
+				Tolerance: fastBoundaryTolerance(),
+				Cache:     p.dateCache.groupCache(group, int(first), int(last)),
+				Cap:       &p.lookupCap,
+				Late:      &p.wg,
+			})
+			if err != nil {
+				ch <- fastNarrowResult{err: err}
+				return
+			}
+			ch <- fastNarrowResult{first: res[0].Low, last: res[1].High, center: interpolateCenter(res[2])}
+		}()
+	}
+}
+
+// narrowedPlan waits for a pending narrowed lookup. A narrowing failure keeps
+// the original window, as the previous synchronous implementation did.
+func (p *fastPlanner) narrowedPlan(i int, base *fastPlan, span []int64) (*fastPlan, error) {
+	ch := p.narrowed[i]
+	if ch == nil {
+		return base, nil
+	}
+	select {
+	case res := <-ch:
+		p.narrowed[i] = nil
+		if res.err != nil {
+			Log.Debug("Narrowing the search in '%s' failed: %v", base.group, res.err)
+			return base, nil
+		}
+		plan := *base
+		plan.first, plan.last, plan.center = res.first, res.last, res.center
+		plan.narrowed = true
+		from, to := time.Unix(span[0], 0).Add(-narrowMargin), time.Unix(span[1], 0).Add(narrowMargin)
+		Log.Info("Post found incomplete: searching '%s' only from %s to %s", base.group,
+			from.Format("02.01.2006 15:04 MST"), to.Format("02.01.2006 15:04 MST"))
+		return &plan, nil
+	case <-p.ctx.Done():
+		return nil, p.ctx.Err()
+	}
+}
+
+func (p *fastPlanner) pendingLookups() int {
+	pending := 0
+	for i := range p.ready {
+		if !p.isReady(i) {
+			pending++
+		}
+	}
+	return pending
+}
+
+// scan lets remaining date lookups yield to the scanner while it runs.
+func (p *fastPlanner) scan(plan *fastPlan) ([]*nzbparser.Nzb, error) {
+	pending := p.pendingLookups()
+	if pending > 0 {
+		p.lookupCap.Store(int32(max(4, int(p.cfg.Connections)/4/pending)))
+		defer p.lookupCap.Store(0)
+	}
+	return fastScanGroupCached(plan)
+}
+
+func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConfig, name string, dateCache *directsearchDateCache) error {
 	searchCtx, cancel := context.WithCancel(ctx)
 	var logForwarders sync.WaitGroup
+	centerDate := args.UnixDate
+	if !args.IsTimestamp {
+		centerDate += 12 * 60 * 60 // a day-precision date is closest to noon on average
+	}
+	targets := []time.Time{time.Unix(startDate, 0), time.Unix(endDate, 0), time.Unix(centerDate, 0)}
+	planner := newFastPlanner(searchCtx, cfg, targets, dateCache, &logForwarders)
 	defer func() {
 		cancel()
+		planner.wg.Wait()
 		logForwarders.Wait()
 	}()
 
@@ -52,56 +377,60 @@ func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConf
 		defer maintainDirectsearchCache()
 	}
 
-	centerDate := args.UnixDate
-	if !args.IsTimestamp {
-		centerDate += 12 * 60 * 60 // a day-precision date is closest to noon on average
-	}
-	targets := []time.Time{time.Unix(startDate, 0), time.Unix(centerDate, 0), time.Unix(endDate, 0)}
 	Log.Info("Looking up the search window from %s to %s in %d group(s) ...",
-		targets[0].Format("02.01.2006 15:04 MST"), targets[2].Format("02.01.2006 15:04 MST"), len(args.Groups))
-	t0 := time.Now()
-	plans := planGroups(searchCtx, cfg, targets, &logForwarders)
-	Log.Info("Search window found in %s", time.Since(t0).Round(100*time.Millisecond))
-
-	usablePlans := 0
-	for _, p := range plans {
-		if p.err == nil {
-			usablePlans++
-		}
-	}
-	if usablePlans == 0 {
-		for _, p := range plans {
-			Log.Error("Group '%s': %v", p.group, p.err)
-		}
-		return fmt.Errorf("date lookup failed in all %d group(s)", len(plans))
-	}
+		planner.targets[0].Format("02.01.2006 15:04 MST"), planner.targets[1].Format("02.01.2006 15:04 MST"), len(args.Groups))
+	planner.start()
 
 	var span []int64 // earliest and latest file date of a post found incomplete
 	searched := false
 	lastScanOK := false
-	for _, p := range plans {
+	usablePlans := 0
+	for len(planner.order) > 0 {
 		if searched && conf.Directsearch.FirstGroupOnly && lastScanOK {
 			Log.Info("Skipping other groups based on config settings.")
 			return nil
 		}
-		if p.err != nil {
-			Log.Error("Group '%s': %v", p.group, p.err)
+		i := planner.order[0]
+		if !conf.Directsearch.FirstGroupOnly && !planner.cacheOrder {
+			var err error
+			if i, err = planner.pick(planner.order); err != nil {
+				return err
+			}
+		}
+		for k, j := range planner.order {
+			if j == i {
+				planner.order = append(planner.order[:k:k], planner.order[k+1:]...)
+				break
+			}
+		}
+		base, err := planner.planOf(i)
+		if err != nil {
+			return err
+		}
+		if base.err != nil {
+			Log.Error("Group '%s': %v", base.group, base.err)
 			lastScanOK = false
 			continue
 		}
+		usablePlans++
+		plan := base
 		if span != nil {
-			narrow(p, span)
+			planner.startNarrowing(span, append([]int{i}, planner.order...))
+			plan, err = planner.narrowedPlan(i, base, span)
+			if err != nil {
+				return err
+			}
 		}
 		searched = true
-		Log.Info("Searching in group '%s' (%s articles) ...", p.group, FormatNumberWithApostrophe(p.size()))
-		nzbs, err := fastScanGroupCached(p)
+		Log.Info("Searching in group '%s' (%s articles) ...", plan.group, FormatNumberWithApostrophe(plan.size()))
+		nzbs, err := planner.scan(plan)
 		lastScanOK = err == nil
 		if err != nil {
-			Log.Error("Group '%s': %v", p.group, err)
+			Log.Error("Group '%s': %v", plan.group, err)
 			continue
 		}
 		if len(nzbs) == 0 {
-			Log.Warn("No result found in group '%s'", p.group)
+			Log.Warn("No result found in group '%s'", plan.group)
 			continue
 		}
 		complete := false
@@ -118,7 +447,7 @@ func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConf
 			}
 		}
 		if complete && conf.Directsearch.StopWhenComplete {
-			Log.Info("Complete post found in '%s': skipping the remaining groups", p.group)
+			Log.Info("Complete post found in '%s': skipping the remaining groups", plan.group)
 			return nil
 		}
 		if !complete && span == nil {
@@ -131,70 +460,10 @@ func fastSearchGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConf
 			}
 		}
 	}
+	if usablePlans == 0 {
+		return fmt.Errorf("date lookup failed in all %d group(s)", len(args.Groups))
+	}
 	return nil
-}
-
-// planGroups looks up the window of every group at the same time, each with its own
-// DirectSearch on the shared pool. Unless first_group_only preserves the NZBLNK
-// group order, the groups are returned smallest window first, failed lookups last.
-func planGroups(ctx context.Context, cfg nntpDirectSearch.DirectSearchConfig, targets []time.Time, logForwarders *sync.WaitGroup) []*fastPlan {
-	plans := make([]*fastPlan, len(args.Groups))
-	var wg sync.WaitGroup
-	for i, g := range args.Groups {
-		p := &fastPlan{group: g}
-		plans[i] = p
-		wg.Go(func() {
-			var err error
-			p.ds, err = nntpDirectSearch.New(pool, ctx)
-			if err != nil {
-				p.err = err
-				return
-			}
-			logForwarders.Go(func() { forwardDirectSearchLog(ctx, p.ds) })
-			c := cfg
-			c.Connections = max(4, cfg.Connections/uint(len(args.Groups)))
-			if err = p.ds.SetConfig(c); err != nil {
-				p.err = err
-				return
-			}
-			if err = p.ds.SwitchToGroup(g); err != nil {
-				p.err = err
-				return
-			}
-			res, err := p.ds.FastBoundaries(targets, fastBoundaryTolerance())
-			if err != nil {
-				p.err = fmt.Errorf("date lookup failed: %v", err)
-				return
-			}
-			p.first, p.center, p.last = res[0].Low, res[1].Low, res[2].High
-			p.ds.SetConfig(cfg) // the scan uses all connections
-		})
-	}
-	wg.Wait()
-	if conf.Directsearch.FirstGroupOnly {
-		return plans
-	}
-	sort.SliceStable(plans, func(i, j int) bool {
-		if (plans[i].err == nil) != (plans[j].err == nil) {
-			return plans[i].err == nil
-		}
-		return plans[i].size() < plans[j].size()
-	})
-	return plans
-}
-
-// narrow limits a group to the time span of a post found incomplete in another group.
-func narrow(p *fastPlan, span []int64) {
-	from, to := time.Unix(span[0], 0).Add(-narrowMargin), time.Unix(span[1], 0).Add(narrowMargin)
-	res, err := p.ds.FastBoundaries([]time.Time{from, time.Unix(span[0], 0), to}, fastBoundaryTolerance())
-	if err != nil {
-		Log.Debug("Narrowing the search in '%s' failed: %v", p.group, err)
-		return
-	}
-	p.first, p.center, p.last = res[0].Low, res[1].Low, res[2].High
-	p.narrowed = true
-	Log.Info("Post found incomplete: searching '%s' only from %s to %s", p.group,
-		from.Format("02.01.2006 15:04 MST"), to.Format("02.01.2006 15:04 MST"))
 }
 
 // fastScanGroupCached serves or stores the exact-search result cache when it is

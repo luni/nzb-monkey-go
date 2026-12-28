@@ -143,6 +143,9 @@ func TestLoadConfigDetailed(t *testing.T) {
 	if conf.Directsearch.Connections != 20 {
 		t.Errorf("Directsearch.Connections = %d, want default 20", conf.Directsearch.Connections)
 	}
+	if !conf.Directsearch.DateCache || conf.Directsearch.DateCachePath != "" || conf.Directsearch.DateCacheSize != 1 {
+		t.Errorf("unexpected date cache defaults: %+v", conf.Directsearch)
+	}
 }
 
 // a NEWZNAB entry must register a dynamic engine that resolves through
@@ -280,5 +283,27 @@ directsearch = "indexer.example.org,KEY-ABC"
 	}
 	if engine.name != "NZB direct search" || engine.apikey != "" {
 		t.Fatalf("builtin directsearch was replaced by NEWZNAB entry: %+v", engine)
+	}
+}
+
+func TestLoadConfigDirectsearchDateCache(t *testing.T) {
+	originalConfFile := confFile
+	t.Cleanup(func() { confFile = originalConfFile })
+	confFile = writeConfig(t, `
+[GENERAL]
+target = "EXECUTE"
+
+[SEARCHENGINES]
+directsearch = 1
+
+[DIRECTSEARCH]
+date_cache = false
+date_cache_path = "/tmp/date-cache"
+date_cache_size = 7
+`)
+	loadConfig()
+
+	if conf.Directsearch.DateCache || conf.Directsearch.DateCachePath != "/tmp/date-cache" || conf.Directsearch.DateCacheSize != 7 {
+		t.Fatalf("unexpected date cache config: %+v", conf.Directsearch)
 	}
 }

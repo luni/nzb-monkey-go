@@ -55,6 +55,8 @@ func runIntegration(t *testing.T, cfgPath string, nzblnk string) (string, int) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, testBinary(t), "--config", cfgPath, nzblnk)
+	// the date cache is on by default: keep test runs out of the real user cache
+	cmd.Env = append(os.Environ(), "XDG_CACHE_HOME="+t.TempDir())
 	out, err := cmd.CombinedOutput()
 	code := 0
 	if err != nil {

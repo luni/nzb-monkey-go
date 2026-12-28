@@ -247,3 +247,6 @@ See [Direct search](directsearch.md) for how it works and tuning advice.
 | `cache_s3_prefix` | `"nzb-monkey-go"` | Key prefix inside the bucket. |
 | `cache_s3_access_key` / `cache_s3_secret_key` | `""` | S3 credentials - required for the S3 backend, stored in plaintext. |
 | `cache_s3_path_style` | `true` | Path-style bucket addressing (required by most S3-compatible storage). |
+| `date_cache` | `true` | Fast scanner only: keep a persistent per-server/group date-point cache so later date lookups need far fewer probes. Cached points are re-verified on the server, so they only save time - they can never produce a wrong window. |
+| `date_cache_path` | `""` | Directory for the date cache; empty uses a `datecache` subdirectory inside `cache_path` (or the OS user cache dir). `~/` is expanded. Independent of `cache` and its backend. |
+| `date_cache_size` | `1` | Maximum date cache size in MB; the oldest group files are evicted first. |

@@ -11,6 +11,7 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,21 +23,24 @@ import (
 // fake NNTP server: articles 1..total; the wanted post (3 files, 2+2+1 segments) is
 // spread around article 70,000; one XHDR chunk hangs once to exercise re-requesting.
 type fakeNNTP struct {
-	total      int
-	hits       map[int]string
-	hangChunk  int // first article of the chunk that hangs on its first request
-	hung       atomic.Bool
-	badChunk   int    // first article of a subject chunk the server always fails (0 = none)
-	deadChunk  int    // first article of a subject chunk the server never answers (0 = none)
-	cutRange   [2]int // exact subject range whose answer stops midway, like the test provider's compressed bug
-	overHang   int    // the first XOVER covering this article sends the lines before it, then hangs
-	overHung   atomic.Bool
-	dateDelay  func(a, b int) time.Duration // optional: delay of an XHDR Date answer
-	noCompress bool                         // the server rejects XFEATURE COMPRESS
-	compressed atomic.Int64                 // answers sent compressed
-	xoverReqs  atomic.Int64
-	xhdrCalls  atomic.Int64
-	xhdrArts   atomic.Int64
+	total          int
+	hits           map[int]string
+	hangChunk      int // first article of the chunk that hangs on its first request
+	hung           atomic.Bool
+	badChunk       int    // first article of a subject chunk the server always fails (0 = none)
+	deadChunk      int    // first article of a subject chunk the server never answers (0 = none)
+	cutRange       [2]int // exact subject range whose answer stops midway, like the test provider's compressed bug
+	overHang       int    // the first XOVER covering this article sends the lines before it, then hangs
+	overHung       atomic.Bool
+	dateDelay      func(a, b int) time.Duration  // optional: delay of an XHDR Date answer
+	dateFunc       func(n int) (time.Time, bool) // optional: custom/missing article date
+	dateRequestsMu sync.Mutex
+	dateRequests   [][2]int // XHDR Date ranges, for cache verification tests
+	noCompress     bool     // the server rejects XFEATURE COMPRESS
+	compressed     atomic.Int64
+	xoverReqs      atomic.Int64
+	xhdrCalls      atomic.Int64
+	xhdrArts       atomic.Int64
 }
 
 func newFakeNNTP() *fakeNNTP {
@@ -71,6 +75,27 @@ func (f *fakeNNTP) date(n int) time.Time {
 		d = d.Add(-5 * time.Hour) // a poster with a wrong clock
 	}
 	return d
+}
+
+func (f *fakeNNTP) articleDate(n int) (time.Time, bool) {
+	if f.dateFunc != nil {
+		return f.dateFunc(n)
+	}
+	return f.date(n), true
+}
+
+func (f *fakeNNTP) dateRanges() [][2]int {
+	f.dateRequestsMu.Lock()
+	defer f.dateRequestsMu.Unlock()
+	out := make([][2]int, len(f.dateRequests))
+	copy(out, f.dateRequests)
+	return out
+}
+
+func (f *fakeNNTP) resetDateRanges() {
+	f.dateRequestsMu.Lock()
+	f.dateRequests = nil
+	f.dateRequestsMu.Unlock()
 }
 
 func (f *fakeNNTP) serve(t *testing.T, l net.Listener) {
@@ -138,23 +163,29 @@ func (f *fakeNNTP) handle(c net.Conn) {
 			var a, b int
 			fmt.Sscanf(cmd[2], "%d-%d", &a, &b)
 			f.xhdrCalls.Add(1)
-			if f.badChunk != 0 && a == f.badChunk && !strings.EqualFold(cmd[1], "Date") {
+			isDate := strings.EqualFold(cmd[1], "Date")
+			if isDate {
+				f.dateRequestsMu.Lock()
+				f.dateRequests = append(f.dateRequests, [2]int{a, b})
+				f.dateRequestsMu.Unlock()
+			}
+			if f.badChunk != 0 && a == f.badChunk && !isDate {
 				fmt.Fprint(w, "503 internal error\r\n")
 				w.Flush()
 				continue
 			}
-			if f.deadChunk != 0 && a == f.deadChunk && !strings.EqualFold(cmd[1], "Date") {
+			if f.deadChunk != 0 && a == f.deadChunk && !isDate {
 				w.Flush()
 				time.Sleep(time.Hour) // until the client gives up and closes the connection
 				return
 			}
-			if f.cutRange[0] != 0 && a == f.cutRange[0] && b == f.cutRange[1] && !strings.EqualFold(cmd[1], "Date") {
+			if f.cutRange[0] != 0 && a == f.cutRange[0] && b == f.cutRange[1] && !isDate {
 				fmt.Fprintf(w, "221 Subject follows\r\n%d %s\r\n", a, f.subject(a)) // a few lines, then nothing
 				w.Flush()
 				time.Sleep(time.Hour)
 				return
 			}
-			if f.dateDelay != nil && strings.EqualFold(cmd[1], "Date") {
+			if f.dateDelay != nil && isDate {
 				if d := f.dateDelay(a, b); d > 0 {
 					w.Flush()
 					time.Sleep(d)
@@ -166,8 +197,10 @@ func (f *fakeNNTP) handle(c net.Conn) {
 			}
 			var sb strings.Builder
 			for n := a; n <= b && n <= f.total; n++ {
-				if strings.EqualFold(cmd[1], "Date") {
-					fmt.Fprintf(&sb, "%d %s\r\n", n, f.date(n).Format(time.RFC1123Z))
+				if isDate {
+					if d, ok := f.articleDate(n); ok {
+						fmt.Fprintf(&sb, "%d %s\r\n", n, d.Format(time.RFC1123Z))
+					}
 				} else {
 					fmt.Fprintf(&sb, "%d %s\r\n", n, f.subject(n))
 				}

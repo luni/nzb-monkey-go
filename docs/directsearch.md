@@ -46,9 +46,16 @@ For every group in the NZBLNK:
 
 With `fast_scan = true`:
 
-1. **Date lookup** - the article windows of all groups are located in parallel
-   from a small number of optionally compressed `XHDR Date` probes. The smallest suitable
-   group is scanned first.
+1. **Date lookup** - the article windows of all groups are located at once and
+   continuously: every `XHDR Date` answer immediately refines the date brackets
+   and the next probe goes where it helps most (single-article probes inside,
+   5-article median checks at bracket ends, duplicated slow probes). A group's
+   scan starts as soon as its window is verified and provably the smallest -
+   lookups still running in the background yield connections to it. A
+   persistent per-server/group date cache (`date_cache`, one point per day)
+   seeds later lookups; cached points are only hints and are re-verified on the
+   server, so a stale entry costs time, never a wrong result, and groups whose
+   article numbering was reset are detected and discarded automatically.
 2. **Subject scan** - only `XHDR Subject` data is read, in chunks ordered by
    their distance to the article closest to the NZBLNK date. Large windows are
    additionally sampled on a coarse grid so a large post far from that date is
@@ -96,6 +103,11 @@ See the [configuration reference](configuration.md#directsearch) for all keys.
 - `boundaries_scanner_step` / `boundaries_scanner_tolerance` - tuning of the
   classic boundary scan / fast date lookup (defaults 500 / 30 s) - normally no
   need to change.
+- `date_cache` / `date_cache_path` / `date_cache_size` - the persistent
+  date-point cache used by the fast scanner's date lookup (defaults: on, inside
+  `cache_path`/`datecache`, 1 MB). It is independent of the `cache` overview
+  store and its backend; points expire only with the article itself and are
+  evicted oldest-first once the size limit is exceeded.
 - `compression` - request compressed NNTP bodies when the server supports it
   (default true). Fast scans use `XFEATURE COMPRESS GZIP`; the cached classic
   scanner uses XZVER. XZVER is not standardized; both the Astraweb yEnc-framed

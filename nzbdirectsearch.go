@@ -200,7 +200,7 @@ func directSearchOnServer(server *UsenetServer, name string) error {
 	go forwardDirectSearchLog(directSearchCtx, directSearch)
 
 	if conf.Directsearch.FastScan {
-		return fastSearchGroups(directSearchCtx, directSearchConfig, name)
+		return fastSearchGroups(directSearchCtx, directSearchConfig, name, initDirectsearchDateCache(server))
 	}
 
 	// iterate over groups
