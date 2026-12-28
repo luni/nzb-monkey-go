@@ -29,6 +29,7 @@
 - directsearch: narrowing lookups for later groups after an incomplete post now run in the background instead of blocking the scan
 - nntp: recover compressed answers the server cuts without finishing the stream (the 4,096-byte fault documented by nzblnk-turbo): every compressed request is followed by a pipelined DATE whose answer ends the stream early when cut - the missing tail is then asked for again at a different size, or the range is halved, instead of stalling and disabling compression for the rest of the scan
 - nntpPool: a connection refused by closing before the greeting is retried once a minute instead of every conn_wait_time - the provider answering that way blocks the account for a while, and immediate redials make the block longer (nzblnk-turbo)
+- nntp: use the compressed XZHDR/XZVER variants when a server refuses XFEATURE COMPRESS GZIP but lists them in CAPABILITIES - the fast scanner's subject reads and hit-range overview fetches then stay compressed on such servers; a server refusing them anyway falls back to plain requests (nzblnk-turbo)
 #### v0.4.1
 
 #### v0.4.0

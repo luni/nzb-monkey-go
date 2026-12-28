@@ -44,9 +44,14 @@ func (c *Conn) OverviewReaderCompressed(begin, end int) (*bufio.Reader, error) {
 		if serr := c.consumeSentinel(); serr != nil {
 			return nil, serr
 		}
+		if code == 500 || code == 501 || code == 502 {
+			// the server refuses XZVER outright (it does not have to list it
+			// in CAPABILITIES to be asked): uncompressed requests from here
+			c.xzver = false
+		}
 		return nil, Error{code, status}
 	}
-	reader, err := newCompressedOverviewReader(c, c.r)
+	reader, err := newCompressedLinesReader(c, c.r)
 	if err != nil {
 		return nil, err
 	}
@@ -76,13 +81,13 @@ func (c *Conn) writeRangedCompressed(cmdline string) error {
 	return err
 }
 
-// compressedOverviewReader converts the supported XZVER wire dialects into
-// the same response shape as an uncompressed OVER response: overview lines
-// followed by a terminating dot line. XZVER was never standardized: Astraweb
-// documented it as yEnc-encoded deflate data with a plaintext NNTP terminator,
-// while Diablo-based servers send a binary zlib stream with the terminator
-// inside the compressed data.
-type compressedOverviewReader struct {
+// compressedLinesReader converts the supported XZVER/XZHDR wire dialects into
+// the same response shape as an uncompressed OVER/XHDR response: data lines
+// followed by a terminating dot line. XZVER and XZHDR were never standardized:
+// Astraweb documented them as yEnc-encoded deflate data with a plaintext NNTP
+// terminator, while Diablo-based servers send a binary zlib stream with the
+// terminator inside the compressed data.
+type compressedLinesReader struct {
 	conn      *Conn
 	wire      *bufio.Reader
 	format    xzverFormat
@@ -96,7 +101,7 @@ type compressedOverviewReader struct {
 	sentinel  bool        // the DATE answer was consumed
 }
 
-func newCompressedOverviewReader(conn *Conn, wire *bufio.Reader) (*compressedOverviewReader, error) {
+func newCompressedLinesReader(conn *Conn, wire *bufio.Reader) (*compressedLinesReader, error) {
 	magic, err := wire.Peek(len(xzverYBegin))
 	if err != nil {
 		return nil, err
@@ -108,7 +113,7 @@ func newCompressedOverviewReader(conn *Conn, wire *bufio.Reader) (*compressedOve
 		// sniff for a zlib header here: a raw deflate stream can legitimately
 		// start with bytes that satisfy the zlib header checksum, making the
 		// two formats fundamentally ambiguous without out-of-band knowledge.
-		stream := newCompressedOverviewStream(conn, wire, xzverFormatYEnc, chain)
+		stream := newCompressedLinesStream(conn, wire, xzverFormatYEnc, chain)
 		stream.transport = chain
 		return stream, nil
 	}
@@ -122,7 +127,7 @@ func newCompressedOverviewReader(conn *Conn, wire *bufio.Reader) (*compressedOve
 	if err != nil {
 		return nil, err
 	}
-	stream := newCompressedOverviewStream(conn, wire, xzverFormatBinaryZlib, zr)
+	stream := newCompressedLinesStream(conn, wire, xzverFormatBinaryZlib, zr)
 	stream.guard = g
 	// The yEnc dialect is delimited by its framing, but the binary zlib stream
 	// ends with an Adler-32 checksum - and a server may send that checksum
@@ -133,8 +138,8 @@ func newCompressedOverviewReader(conn *Conn, wire *bufio.Reader) (*compressedOve
 	return stream, nil
 }
 
-func newCompressedOverviewStream(conn *Conn, wire *bufio.Reader, format xzverFormat, inflate io.ReadCloser) *compressedOverviewReader {
-	r := &compressedOverviewReader{
+func newCompressedLinesStream(conn *Conn, wire *bufio.Reader, format xzverFormat, inflate io.ReadCloser) *compressedLinesReader {
+	r := &compressedLinesReader{
 		conn:    conn,
 		wire:    wire,
 		format:  format,
@@ -146,13 +151,13 @@ func newCompressedOverviewStream(conn *Conn, wire *bufio.Reader, format xzverFor
 
 // storeSum records the finished stream's checksum on the connection so a
 // duplicated copy sent by the server can be dropped before the next status.
-func (r *compressedOverviewReader) storeSum() {
+func (r *compressedLinesReader) storeSum() {
 	if r.sum != nil && r.conn != nil {
 		r.conn.lastSum = r.sum.Sum(nil)
 	}
 }
 
-func (r *compressedOverviewReader) Read(p []byte) (int, error) {
+func (r *compressedLinesReader) Read(p []byte) (int, error) {
 	for len(r.pending) == 0 {
 		if r.finished {
 			return 0, io.EOF
@@ -166,7 +171,7 @@ func (r *compressedOverviewReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
-func (r *compressedOverviewReader) nextLine() error {
+func (r *compressedLinesReader) nextLine() error {
 	line, err := r.lines.ReadString('\n')
 	if r.cutByServer() {
 		return r.finishCut()
@@ -231,7 +236,7 @@ func (r *compressedOverviewReader) nextLine() error {
 // cutByServer reports whether the guard stopped the compressed stream at the
 // pipelined DATE answer: the server ended the answer without finishing the
 // stream (the 4,096-byte fault).
-func (r *compressedOverviewReader) cutByServer() bool {
+func (r *compressedLinesReader) cutByServer() bool {
 	return r.guard != nil && r.guard.hit
 }
 
@@ -239,7 +244,7 @@ func (r *compressedOverviewReader) cutByServer() bool {
 // is read, so the connection stays synchronized. The lines decompressed before
 // the cut were delivered already; the partial one is dropped. errTruncated
 // tells the caller to ask for the missing tail again at a different size.
-func (r *compressedOverviewReader) finishCut() error {
+func (r *compressedLinesReader) finishCut() error {
 	r.finished = true
 	if err := r.consumeSentinel(); err != nil {
 		return err
@@ -250,7 +255,7 @@ func (r *compressedOverviewReader) finishCut() error {
 // consumeSentinel reads the answer of the DATE pipelined after the XZVER
 // request. The guard's handed-out bytes leave the wire first: they still sit
 // ahead of the status line there.
-func (r *compressedOverviewReader) consumeSentinel() error {
+func (r *compressedLinesReader) consumeSentinel() error {
 	if r.sentinel || r.conn == nil {
 		return nil
 	}
@@ -269,7 +274,7 @@ func isNNTPDotLine(line string) bool {
 // line. The checksum bytes of a zlib stream do not produce output, so stopping
 // as soon as the dot line appears would leave those bytes on the NNTP
 // connection and corrupt the next response.
-func (r *compressedOverviewReader) finishEmbeddedTerminator() error {
+func (r *compressedLinesReader) finishEmbeddedTerminator() error {
 	if _, err := io.Copy(io.Discard, r.lines); err != nil {
 		return err
 	}
@@ -283,7 +288,7 @@ func (r *compressedOverviewReader) finishEmbeddedTerminator() error {
 // not contain the NNTP terminator. yEnc-framed XZVER has already consumed its
 // plaintext terminator as part of the yEnc trailer handling; a binary zlib
 // response carries the plaintext terminator after the compressed stream.
-func (r *compressedOverviewReader) finishCompressedPayload() error {
+func (r *compressedLinesReader) finishCompressedPayload() error {
 	if err := r.drainTransport(); err != nil {
 		return err
 	}
@@ -303,7 +308,7 @@ func (r *compressedOverviewReader) finishCompressedPayload() error {
 // compressed bitstream ends. Deflate and zlib both terminate before their input
 // reaches EOF, so without this step the =yend line and plaintext NNTP
 // terminator would remain queued as if they were the next response.
-func (r *compressedOverviewReader) drainTransport() error {
+func (r *compressedLinesReader) drainTransport() error {
 	if r.transport == nil {
 		return nil
 	}
@@ -593,6 +598,11 @@ func (c *Conn) CompressedOverviewLines(first, last int, fn func(line []byte) err
 func (c *Conn) compressedOverviewLinesOnce(first, last int, fn func(line []byte) error) error {
 	reader, err := c.OverviewReaderCompressed(first, last)
 	if err != nil {
+		// an empty range is answered 420/423 as with plain OVER, not an error
+		var e Error
+		if errors.As(err, &e) && (e.Code == 420 || e.Code == 423) {
+			return nil
+		}
 		return err
 	}
 	for {
@@ -610,5 +620,37 @@ func (c *Conn) compressedOverviewLinesOnce(first, last int, fn func(line []byte)
 		if cbErr := fn([]byte(trimmed)); cbErr != nil {
 			return cbErr
 		}
+	}
+}
+
+// readXZLines reads the compressed body of an accepted XZHDR or XZVER answer
+// and calls fn for every line without CRLF, in order. Both wire dialects are
+// detected by the shared compressed reader. The DATE answer pipelined behind
+// the request is consumed by the reader, so the connection stays in sync; a
+// stream the server cut surfaces as errTruncated, a callback error drains the
+// rest of the answer before it is returned (like scanBody).
+func (c *Conn) readXZLines(fn func([]byte) error) error {
+	reader, err := newCompressedLinesReader(c, c.r)
+	if err != nil {
+		return err
+	}
+	lines := bufio.NewReaderSize(reader, 128*1024)
+	var cbErr error
+	for {
+		line, err := lines.ReadString('\n')
+		trimmed := strings.TrimRight(line, "\r\n")
+		if trimmed == "." {
+			if cbErr == ErrStop {
+				return nil
+			}
+			return cbErr
+		}
+		if err != nil {
+			return err // includes errTruncated
+		}
+		if trimmed == "" || cbErr != nil {
+			continue
+		}
+		cbErr = fn([]byte(trimmed))
 	}
 }

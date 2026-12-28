@@ -60,9 +60,13 @@ type Conn struct {
 	// (Go 1.16: no atomic.Bool)
 	closed int32
 
-	compress bool   // XFEATURE COMPRESS GZIP TERMINATOR accepted (lines.go)
-	noOver   bool   // the server rejected OVER: use XOVER directly
-	group    string // group selected by the last successful Group call
+	compress bool // XFEATURE COMPRESS GZIP TERMINATOR accepted (lines.go)
+	// xzhdr, xzver: the server refused XFEATURE but lists XZHDR/XZVER in
+	// CAPABILITIES; the compressed variants are used instead (xzver.go)
+	xzhdr  bool
+	xzver  bool
+	noOver bool   // the server rejected OVER: use XOVER directly
+	group  string // group selected by the last successful Group call
 	// lastSum is the Adler-32 checksum of the last finished compressed stream.
 	// Some servers send that checksum twice; the copy then stands before the
 	// next response and corrupts it, so it is dropped before the next status

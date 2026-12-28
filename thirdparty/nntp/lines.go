@@ -11,6 +11,10 @@ package nntp
 // Plain "XFEATURE COMPRESS GZIP" is not used: one large provider sometimes cuts those
 // answers off without finishing the stream, so the end of the answer cannot be found.
 //
+// A server refusing XFEATURE but listing XZHDR or XZVER in CAPABILITIES gets the
+// compressed variants of these commands instead (same requests, compressed
+// answers by definition; see xzver.go for the wire dialects).
+//
 // Once compression is enabled, read multi-line answers only with the functions in this
 // file: the other functions of this package do not decompress.
 
@@ -34,17 +38,41 @@ var ErrStop = errors.New("stop")
 
 // EnableCompression asks the server to compress multi-line answers. It returns false if
 // the server does not support XFEATURE COMPRESS GZIP TERMINATOR; the connection then
-// keeps working uncompressed.
+// keeps working - uncompressed, or through the compressed XZHDR/XZVER variants when
+// CAPABILITIES lists them (see xzver.go).
 func (c *Conn) EnableCompression() bool {
 	if _, _, err := c.cmd(290, "XFEATURE COMPRESS GZIP TERMINATOR"); err != nil {
+		c.xzCapabilities()
 		return false
 	}
 	c.compress = true
 	return true
 }
 
-// Compressed reports whether compression is enabled on this connection.
-func (c *Conn) Compressed() bool { return c.compress }
+// xzCapabilities asks CAPABILITIES whether XZHDR and XZVER are offered. It runs
+// once, when XFEATURE compression was refused; any failure leaves the
+// connection as it is - usable, just uncompressed.
+func (c *Conn) xzCapabilities() {
+	caps, err := c.Capabilities()
+	if err != nil {
+		return
+	}
+	for _, cap := range caps {
+		if f := strings.Fields(cap); len(f) > 0 {
+			switch strings.ToUpper(f[0]) {
+			case "XZHDR":
+				c.xzhdr = true
+			case "XZVER":
+				c.xzver = true
+			}
+		}
+	}
+}
+
+// Compressed reports whether compression is enabled on this connection:
+// XFEATURE COMPRESS GZIP TERMINATOR, or the XZHDR/XZVER fallback offered in
+// CAPABILITIES instead.
+func (c *Conn) Compressed() bool { return c.compress || c.xzhdr || c.xzver }
 
 // CurrentGroup returns the group selected by the last successful Group call ("" if none),
 // so a caller can skip a GROUP command for a connection already in that group.
@@ -98,8 +126,17 @@ func (c *Conn) headerLinesRanged(header string, begin, end int, fn func(number i
 
 // headerLinesOnce reads one header field of one range in a single request.
 func (c *Conn) headerLinesOnce(header string, begin, end int, fn func(number int, value []byte) error) error {
-	if err := c.writeRanged(fmt.Sprintf("XHDR %s %d-%d", header, begin, end)); err != nil {
-		return err
+	xz := !c.compress && c.xzhdr
+	var werr error
+	if xz {
+		// XZHDR answers are compressed by definition, so the DATE sentinel is
+		// unconditional - independent of XFEATURE negotiation (fence.go)
+		werr = c.writeRangedCompressed(fmt.Sprintf("XZHDR %s %d-%d", header, begin, end))
+	} else {
+		werr = c.writeRanged(fmt.Sprintf("XHDR %s %d-%d", header, begin, end))
+	}
+	if werr != nil {
+		return werr
 	}
 	code, status, err := c.readStatus()
 	if err != nil {
@@ -107,6 +144,19 @@ func (c *Conn) headerLinesOnce(header string, begin, end int, fn func(number int
 	}
 	var bodyErr error
 	switch {
+	case code == 221 && xz:
+		// the pipelined DATE answer is consumed by the compressed reader
+		return c.readXZLines(func(line []byte) error {
+			sp := bytes.IndexByte(line, ' ')
+			if sp <= 0 {
+				return nil
+			}
+			n, err := strconv.Atoi(string(line[:sp]))
+			if err != nil {
+				return nil
+			}
+			return fn(n, line[sp+1:])
+		})
 	case code == 221:
 		bodyErr = c.readLines(status, func(line []byte) error {
 			sp := bytes.IndexByte(line, ' ')
@@ -122,9 +172,13 @@ func (c *Conn) headerLinesOnce(header string, begin, end int, fn func(number int
 	case code == 420 || code == 423:
 		// no articles in this range
 	default:
+		if xz && (code == 500 || code == 501 || code == 502) {
+			// refuses XZHDR although it advertised it: plain requests from here
+			c.xzhdr = false
+		}
 		bodyErr = Error{code, status}
 	}
-	if c.compress {
+	if c.compress || xz {
 		if serr := c.consumeSentinel(); serr != nil {
 			return serr
 		}
@@ -139,7 +193,8 @@ func (c *Conn) headerLinesOnce(header string, begin, end int, fn func(number int
 // reads the answers in order; fn gets the index of the range with every line. This hides
 // the server's waiting time per request without opening more connections. A server error
 // for one range is returned after all answers have been read, so the connection stays in
-// sync.
+// sync. On a connection whose server offers XZHDR instead of XFEATURE compression the
+// requests go out as XZHDR - same pipelining, same results.
 func (c *Conn) HeaderLinesPipelined(header string, ranges [][2]int, fn func(rangeIndex, number int, value []byte) error) error {
 	results, err := c.HeaderLinesPipelinedDetailed(header, ranges, fn)
 	if err != nil {
@@ -167,10 +222,15 @@ func (c *Conn) HeaderLinesPipelinedDetailed(header string, ranges [][2]int, fn f
 		}
 		c.br = nil
 	}
+	xz := !c.compress && c.xzhdr
+	command := "XHDR"
+	if xz {
+		command = "XZHDR"
+	}
 	var b strings.Builder
 	for _, r := range ranges {
-		fmt.Fprintf(&b, "XHDR %s %d-%d\r\n", header, r[0], r[1])
-		if c.compress {
+		fmt.Fprintf(&b, "%s %s %d-%d\r\n", command, header, r[0], r[1])
+		if c.compress || xz {
 			// a DATE after every compressed request: its answer ends a stream
 			// the server cut, so the cut is recognised at once (see fence.go)
 			b.WriteString("DATE\r\n")
@@ -196,14 +256,19 @@ func (c *Conn) HeaderLinesPipelinedDetailed(header string, ranges [][2]int, fn f
 		}
 		seen := ranges[i][0] - 1
 		var bodyErr error
+		sentinelDone := false
 		switch {
 		case code == 420 || code == 423:
 			// no articles in this range
 		case code != 221:
+			if xz && (code == 500 || code == 501 || code == 502) {
+				// refuses XZHDR although it advertised it: plain requests from here
+				c.xzhdr = false
+			}
 			results[i] = Error{code, status}
 		default:
 			idx := i
-			bodyErr = c.readLines(status, func(line []byte) error {
+			cb := func(line []byte) error {
 				sp := bytes.IndexByte(line, ' ')
 				if sp <= 0 {
 					return nil
@@ -217,9 +282,16 @@ func (c *Conn) HeaderLinesPipelinedDetailed(header string, ranges [][2]int, fn f
 				}
 				seen = n
 				return fn(idx, n, line[sp+1:])
-			})
+			}
+			if xz {
+				// the pipelined DATE answer is consumed by the compressed reader
+				bodyErr = c.readXZLines(cb)
+				sentinelDone = true
+			} else {
+				bodyErr = c.readLines(status, cb)
+			}
 		}
-		if c.compress {
+		if c.compress || (xz && !sentinelDone) {
 			if serr := c.consumeSentinel(); serr != nil {
 				// the connection is out of sync: the answers behind this one
 				// can no longer be read
@@ -262,13 +334,20 @@ func (c *Conn) HeaderLinesPipelinedDetailed(header string, ranges [][2]int, fn f
 // OverviewLines streams the overview lines of articles begin..end to fn, raw (tab
 // separated, see ParseOverviewLine), in ascending order and exactly once per
 // article. OVER is tried once per connection; a server that rejects it gets
-// XOVER directly afterwards, saving a round trip per request. A compressed
+// XOVER directly afterwards, saving a round trip per request. On a connection
+// whose server offers XZVER instead of XFEATURE compression the request goes
+// out as XZVER - same contract, compressed (see xzver.go). A compressed
 // answer the server never finishes (the 4,096-byte fault, see fence.go) is
 // recovered transparently: the missing tail is asked for again at a different
 // size, or the range is halved when nothing arrived at all.
 func (c *Conn) OverviewLines(begin, end int, fn func(line []byte) error) error {
 	if begin > end {
 		return nil
+	}
+	if !c.compress && c.xzver {
+		// the server refused XFEATURE but offers XZVER: the same lines and
+		// the same ordering/recovery contract, compressed
+		return c.CompressedOverviewLines(begin, end, fn)
 	}
 	todo := []span{{begin, end}}
 	recoveries := 0

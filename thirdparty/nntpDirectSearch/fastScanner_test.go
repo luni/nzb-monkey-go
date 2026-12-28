@@ -37,7 +37,10 @@ type fakeNNTP struct {
 	dateRequestsMu sync.Mutex
 	dateRequests   [][2]int // XHDR Date ranges, for cache verification tests
 	noCompress     bool     // the server rejects XFEATURE COMPRESS
+	xzCaps         bool     // like noCompress, but CAPABILITIES lists XZHDR/XZVER and those commands work compressed
 	compressed     atomic.Int64
+	xzReqs         atomic.Int64 // XZHDR/XZVER requests
+	plainReads     atomic.Int64 // plain XHDR/XOVER requests (0 on an xz-only server)
 	xoverReqs      atomic.Int64
 	xhdrCalls      atomic.Int64
 	xhdrArts       atomic.Int64
@@ -131,6 +134,15 @@ func (f *fakeNNTP) handle(c net.Conn) {
 			fmt.Fprintf(w, "%s ok\r\n%s.\r\n", code, text)
 		}
 	}
+	sendXZ := func(code, text string) { // XZHDR/XZVER answer: compressed by definition, no [COMPRESS=GZIP] mark
+		f.compressed.Add(1)
+		var buf bytes.Buffer
+		z := zlib.NewWriter(&buf)
+		z.Write([]byte(text + ".\r\n"))
+		z.Close()
+		fmt.Fprintf(w, "%s data follows\r\n", code)
+		w.Write(buf.Bytes())
+	}
 	for {
 		line, err := r.ReadString('\n')
 		if err != nil {
@@ -148,18 +160,30 @@ func (f *fakeNNTP) handle(c net.Conn) {
 				fmt.Fprint(w, "281 ok\r\n")
 			}
 		case "XFEATURE":
-			if f.noCompress {
+			if f.noCompress || f.xzCaps {
 				fmt.Fprint(w, "500 Unknown command\r\n")
 				break
 			}
 			compress = true
 			terminator = strings.Contains(strings.ToUpper(line), "TERMINATOR")
 			fmt.Fprint(w, "290 ok\r\n")
+		case "CAPABILITIES":
+			if !f.xzCaps {
+				fmt.Fprint(w, "500 Unknown command\r\n")
+				break
+			}
+			fmt.Fprint(w, "101 capability list follows\r\nVERSION 2\r\nXZHDR\r\nXZVER\r\n.\r\n")
 		case "DATE":
 			fmt.Fprint(w, "111 20261205000000\r\n")
 		case "GROUP":
 			fmt.Fprintf(w, "211 %d 1 %d %s\r\n", f.total, f.total, cmd[1])
-		case "XHDR":
+		case "XHDR", "XZHDR":
+			xz := strings.EqualFold(cmd[0], "XZHDR")
+			if xz {
+				f.xzReqs.Add(1)
+			} else {
+				f.plainReads.Add(1)
+			}
 			var a, b int
 			fmt.Sscanf(cmd[2], "%d-%d", &a, &b)
 			f.xhdrCalls.Add(1)
@@ -206,10 +230,20 @@ func (f *fakeNNTP) handle(c net.Conn) {
 				}
 			}
 			f.xhdrArts.Add(int64(b - a + 1))
-			send("221", sb.String())
+			if xz {
+				sendXZ("221", sb.String())
+			} else {
+				send("221", sb.String())
+			}
 		case "OVER":
 			fmt.Fprint(w, "400 Unrecognized command\r\n")
-		case "XOVER":
+		case "XOVER", "XZVER":
+			xz := strings.EqualFold(cmd[0], "XZVER")
+			if xz {
+				f.xzReqs.Add(1)
+			} else {
+				f.plainReads.Add(1)
+			}
 			var a, b int
 			fmt.Sscanf(cmd[1], "%d-%d", &a, &b)
 			f.xoverReqs.Add(1)
@@ -222,12 +256,16 @@ func (f *fakeNNTP) handle(c net.Conn) {
 				fmt.Fprintf(&sb, "%d\t%s\tposter <p@x>\tSat, 05 Dec 2026 00:00:00 GMT\t<id%d@x>\t\t700000\t5000\r\n", n, f.subject(n), n)
 			}
 			if hang { // the lines so far, then nothing until the client gives up
-				if compress {
+				if compress || xz {
 					var buf bytes.Buffer
 					z := zlib.NewWriter(&buf)
 					z.Write([]byte(sb.String()))
 					z.Flush()
-					fmt.Fprint(w, "224 ok [COMPRESS=GZIP]\r\n")
+					if xz {
+						fmt.Fprint(w, "224 data follows\r\n")
+					} else {
+						fmt.Fprint(w, "224 ok [COMPRESS=GZIP]\r\n")
+					}
 					w.Write(buf.Bytes())
 				} else {
 					fmt.Fprintf(w, "224 ok\r\n%s", sb.String())
@@ -236,7 +274,11 @@ func (f *fakeNNTP) handle(c net.Conn) {
 				io.Copy(io.Discard, r)
 				return
 			}
-			send("224", sb.String())
+			if xz {
+				sendXZ("224", sb.String())
+			} else {
+				send("224", sb.String())
+			}
 		case "QUIT":
 			fmt.Fprint(w, "205 bye\r\n")
 			w.Flush()
@@ -325,20 +367,27 @@ func checkPost(t *testing.T, nzbs []*nzbparser.Nzb) {
 func TestFastMessageScanner(t *testing.T) {
 	quickTimes(t, time.Second, 20*time.Second)
 	cases := []struct {
-		name        string
-		stop        bool
-		noCompress  bool
-		wantMaxArts int64
+		name           string
+		stop           bool
+		noCompress     bool
+		xzCaps         bool
+		wantCompressed bool
+		wantMaxArts    int64
 	}{
 		// a full scan reads 200,000; chunks in flight when it stops are still answered
-		{"outward + early stop", true, false, 110000},
-		{"outward + early stop, server without compression", true, true, 110000},
-		{"full scan with a hanging chunk", false, false, 215000},
+		{"outward + early stop", true, false, false, true, 110000},
+		{"outward + early stop, server without compression", true, true, false, false, 110000},
+		// XFEATURE refused but XZHDR/XZVER in CAPABILITIES: compressed subject
+		// and overview reads anyway (issue #16)
+		{"outward + early stop, xz-only server", true, false, true, true, 110000},
+		{"full scan with a hanging chunk", false, false, false, true, 215000},
+		{"full scan, xz-only server", false, false, true, true, 215000},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeNNTP()
 			f.noCompress = tc.noCompress
+			f.xzCaps = tc.xzCaps
 			ds, done := newTestSearch(t, f)
 			defer done()
 			progress := atomic.Int64{}
@@ -360,8 +409,16 @@ func TestFastMessageScanner(t *testing.T) {
 			if !tc.stop && ds.GetLinesRead() < uint64(f.total) {
 				t.Fatalf("full scan read only %d subjects", ds.GetLinesRead())
 			}
-			if n := f.compressed.Load(); tc.noCompress && n != 0 || !tc.noCompress && n == 0 {
-				t.Fatalf("%d compressed answers (server without compression: %v)", n, tc.noCompress)
+			if n := f.compressed.Load(); tc.wantCompressed && n == 0 || !tc.wantCompressed && n != 0 {
+				t.Fatalf("%d compressed answers (wantCompressed: %v)", n, tc.wantCompressed)
+			}
+			if tc.xzCaps {
+				if f.xzReqs.Load() == 0 {
+					t.Fatal("no XZHDR/XZVER requests on an xz-only server")
+				}
+				if n := f.plainReads.Load(); n != 0 {
+					t.Fatalf("%d plain header/overview reads on an xz-only server, want 0", n)
+				}
 			}
 			if progress.Load() == 0 {
 				t.Fatal("no progress reported")

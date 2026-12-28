@@ -90,14 +90,14 @@ func TestSetDeadlines(t *testing.T) {
 }
 
 func TestBasics(t *testing.T) {
-	basicServer = strings.Join(strings.Split(basicServer, "\n"), "\r\n")
-	basicClient = strings.Join(strings.Split(basicClient, "\n"), "\r\n")
+	srvScript := strings.Join(strings.Split(basicServer, "\n"), "\r\n")
+	clientScript := strings.Join(strings.Split(basicClient, "\n"), "\r\n")
 
 	var cmdbuf bytes.Buffer
 	var fake faker
 	fake.Writer = &cmdbuf
 
-	conn := &Conn{conn: fake, r: bufio.NewReader(newStagedReader(basicServer))}
+	conn := &Conn{conn: fake, r: bufio.NewReader(newStagedReader(srvScript))}
 
 	// Test some global commands that don't take arguments
 	if _, err := conn.Capabilities(); err != nil {
@@ -240,8 +240,8 @@ Body.
 	}
 
 	actualcmds := cmdbuf.String()
-	if basicClient != actualcmds {
-		t.Fatalf("Got:\n%s\nExpected\n%s", actualcmds, basicClient)
+	if clientScript != actualcmds {
+		t.Fatalf("Got:\n%s\nExpected\n%s", actualcmds, clientScript)
 	}
 }
 

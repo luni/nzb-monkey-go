@@ -109,12 +109,14 @@ See the [configuration reference](configuration.md#directsearch) for all keys.
   store and its backend; points expire only with the article itself and are
   evicted oldest-first once the size limit is exceeded.
 - `compression` - request compressed NNTP bodies when the server supports it
-  (default true). Fast scans use `XFEATURE COMPRESS GZIP`; the cached classic
-  scanner uses XZVER. XZVER is not standardized; both the Astraweb yEnc-framed
-  deflate variant and the binary zlib-stream variant used by Diablo-based
-  servers are supported. Unsupported compression falls back automatically.
-  If a server has the rare bug of cutting compressed answers short, affected
-  fast-scan chunks are retried and then skipped; disable `compression` if
+  (default true). Fast scans use `XFEATURE COMPRESS GZIP`; on a server that
+  refuses it but lists `XZHDR`/`XZVER` in CAPABILITIES, the compressed XZHDR/
+  XZVER variants are used instead. The cached classic scanner uses XZVER.
+  XZVER is not standardized; both the Astraweb yEnc-framed deflate variant and
+  the binary zlib-stream variant used by Diablo-based servers are supported.
+  Unsupported compression falls back automatically.
+  If a server has the rare bug of cutting compressed answers short, the
+  missing tail is asked for again transparently; disable `compression` if
   results are missing on such a server.
 
 ## Multiple servers (fallback)
