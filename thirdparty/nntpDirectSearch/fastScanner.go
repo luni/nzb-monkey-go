@@ -47,10 +47,15 @@ type FastScanOptions struct {
 var (
 	fastHedge = 4 * time.Second  // a request without an answer this long is sent again
 	fastStall = 20 * time.Second // a request that receives nothing this long fails
+	// articles per XHDR request. A request has a large fixed cost on typical
+	// providers, but a scan that can stop early wastes whatever the in-flight
+	// chunks cover beyond the post - so searches read with small chunks and
+	// full scans (which must cover everything anyway) with large ones.
+	fastChunk       uint = 5000 // full scans
+	fastSearchChunk uint = 2500 // scans that may stop when the post completes
 )
 
 const (
-	fastChunk     = 5000   // articles per XHDR request
 	fastDepth     = 2      // XHDR requests pipelined per connection
 	fastCopies    = 2      // copies of a request at the same time
 	probeSize     = 100    // subjects per probe
@@ -504,10 +509,14 @@ func (ds *DirectSearch) fastSubjects(ctx context.Context, header string, first, 
 	if center < first || center > last {
 		center = last
 	}
+	chunkSize := fastChunk
+	if opts.StopWhenComplete {
+		chunkSize = fastSearchChunk
+	}
 	var chunks []*fastItem
-	for a := first; a <= last; a += fastChunk {
-		chunks = append(chunks, &fastItem{first: a, last: min(a+fastChunk-1, last)})
-		if a+fastChunk < a { // overflow
+	for a := first; a <= last; a += chunkSize {
+		chunks = append(chunks, &fastItem{first: a, last: min(a+chunkSize-1, last)})
+		if a+chunkSize < a { // overflow
 			break
 		}
 	}

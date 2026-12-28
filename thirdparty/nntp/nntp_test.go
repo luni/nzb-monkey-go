@@ -349,3 +349,42 @@ func TestNoGreeting(t *testing.T) {
 		}
 	})
 }
+
+// A server over its connection limit can answer the greeting itself with a
+// refusal code instead of 200/201. That must surface as the coded error, not
+// as a healthy connection whose first command then fails unclassifiably.
+func TestRefusalGreeting(t *testing.T) {
+	t.Run("502 greeting", func(t *testing.T) {
+		server, client := net.Pipe()
+		go func() {
+			fmt.Fprint(server, "502 too many connections\r\n")
+		}()
+		conn, err := newConn(client)
+		if conn != nil {
+			t.Fatal("a 502 greeting must not yield a connection")
+		}
+		if err == nil || len(err.Error()) < 3 || err.Error()[0:3] != "502" {
+			t.Fatalf("want a 502 error the pool can classify, got %v", err)
+		}
+		// the underlying connection is closed: the refusal leaves nothing to reuse
+		if _, werr := client.Write([]byte("x")); werr == nil {
+			// net.Pipe writes only fail once the local end is closed; a write
+			// error is the proof, no error means the close never happened
+			t.Fatal("the connection was not closed after the refusal greeting")
+		}
+	})
+
+	t.Run("healthy greeting still works", func(t *testing.T) {
+		server, client := net.Pipe()
+		go func() {
+			fmt.Fprint(server, "200 posting allowed\r\n")
+		}()
+		conn, err := newConn(client)
+		if err != nil {
+			t.Fatalf("healthy greeting failed: %v", err)
+		}
+		if conn == nil {
+			t.Fatal("no connection for a healthy greeting")
+		}
+	})
+}

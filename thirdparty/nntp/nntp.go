@@ -240,8 +240,27 @@ func newConn(c net.Conn) (res *Conn, err error) {
 		}
 		return
 	}
-	if _, err = res.r.ReadString('\n'); err != nil {
+	var line string
+	if line, err = res.r.ReadString('\n'); err != nil {
 		return
+	}
+	// The greeting is a status line like any other: a server over its
+	// connection limit answers 482/502 right here instead of 200/201, often
+	// followed by a close. Taking that line as a healthy greeting would
+	// surface the refusal only later as a bare read error, hiding it from
+	// the pool's "too many connections" handling.
+	line = strings.TrimSpace(line)
+	if len(line) >= 3 && line[0] >= '4' && line[0] <= '5' {
+		if code, cerr := strconv.ParseUint(line[0:3], 10, 0); cerr == nil {
+			msg := ""
+			if len(line) >= 4 && line[3] == ' ' {
+				msg = line[4:]
+			}
+			err = Error{uint(code), msg}
+			res = nil
+			c.Close()
+			return
+		}
 	}
 
 	return

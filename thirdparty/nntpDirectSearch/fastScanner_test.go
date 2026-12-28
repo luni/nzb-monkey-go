@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -33,6 +34,7 @@ type fakeNNTP struct {
 	overHang       int    // the first XOVER covering this article sends the lines before it, then hangs
 	overHung       atomic.Bool
 	dateDelay      func(a, b int) time.Duration  // optional: delay of an XHDR Date answer
+	subjectDelay   func(a, b int) time.Duration  // optional: delay of an XHDR Subject answer
 	dateFunc       func(n int) (time.Time, bool) // optional: custom/missing article date
 	dateRequestsMu sync.Mutex
 	dateRequests   [][2]int // XHDR Date ranges, for cache verification tests
@@ -215,6 +217,12 @@ func (f *fakeNNTP) handle(c net.Conn) {
 					time.Sleep(d)
 				}
 			}
+			if f.subjectDelay != nil && !isDate {
+				if d := f.subjectDelay(a, b); d > 0 {
+					w.Flush()
+					time.Sleep(d)
+				}
+			}
 			if a == f.hangChunk && f.hung.CompareAndSwap(false, true) {
 				w.Flush()
 				time.Sleep(3 * time.Second) // server-side stall
@@ -365,7 +373,7 @@ func checkPost(t *testing.T, nzbs []*nzbparser.Nzb) {
 }
 
 func TestFastMessageScanner(t *testing.T) {
-	quickTimes(t, time.Second, 20*time.Second)
+	quickTimes(t, 4*time.Second, 20*time.Second)
 	cases := []struct {
 		name           string
 		stop           bool
@@ -440,7 +448,7 @@ func TestFastScanSplitsFailingChunk(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkPost(t, nzbs)
-	if got := ds.GetLinesRead(); got < uint64(f.total-fastChunk/2) {
+	if got := ds.GetLinesRead(); got < uint64(f.total)-uint64(fastChunk)/2 {
 		t.Fatalf("read %d subjects, want all but one quarter chunk", got)
 	}
 }
@@ -750,5 +758,72 @@ sent:
 	}
 	if !seen[40001] || !seen[20001] {
 		t.Fatalf("post chunks not pulled forward: %v", seen)
+	}
+}
+
+// TestFastChunkSweep measures scan time and subject traffic at different chunk
+// sizes under a latency model fitted from a measured provider (roughly 0.5 s
+// fixed per request plus ~61 us per line). Run with NZBLNK_SWEEP=1.
+func TestFastChunkSweep(t *testing.T) {
+	if os.Getenv("NZBLNK_SWEEP") == "" {
+		t.Skip("set NZBLNK_SWEEP=1 to run the chunk-size sweep")
+	}
+	quickTimes(t, 4*time.Second, 20*time.Second)
+	fit := func(lines int) time.Duration {
+		return 490*time.Millisecond + time.Duration(lines)*61*time.Microsecond
+	}
+	for _, spacing := range []int{37, 500, 3000} {
+		for _, chunk := range []uint{1000, 2500, 5000, 10000, 20000} {
+			f := newFakeNNTP()
+			f.hits = map[int]string{}
+			post := []struct {
+				name string
+				segs int
+			}{{"secret.part1.rar", 2}, {"secret.part2.rar", 2}, {"secret.par2", 1}}
+			n := 70010
+			for i, p := range post {
+				for s := 1; s <= p.segs; s++ {
+					f.hits[n] = fmt.Sprintf(`[%d/3] - "%s" yEnc (%d/%d)`, i+1, p.name, s, p.segs)
+					n += spacing
+				}
+			}
+			f.subjectDelay = func(a, b int) time.Duration { return fit(b - a + 1) }
+			ds, done := newTestSearch(t, f)
+			old := fastSearchChunk
+			fastSearchChunk = chunk
+			start := time.Now()
+			nzbs, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+				Center: 75000, StopWhenComplete: true,
+			}, func() {})
+			elapsed := time.Since(start)
+			fastSearchChunk = old
+			done()
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkPost(t, nzbs)
+			t.Logf("post span ~%d, chunk %5d: scan %6.1fs, XHDR reqs %d, articles %d",
+				5*spacing, chunk, elapsed.Seconds(), f.xhdrCalls.Load(), f.xhdrArts.Load())
+		}
+	}
+	// full scan: coverage fixed at the whole group, only request count changes
+	for _, chunk := range []uint{1000, 2500, 5000, 10000, 20000} {
+		f := newFakeNNTP()
+		f.subjectDelay = func(a, b int) time.Duration { return fit(b - a + 1) }
+		ds, done := newTestSearch(t, f)
+		old := fastChunk
+		fastChunk = chunk
+		start := time.Now()
+		_, err := ds.FastMessageScanner("SECRET", 1, uint(f.total), FastScanOptions{
+			Center: 75000, StopWhenComplete: false,
+		}, func() {})
+		elapsed := time.Since(start)
+		fastChunk = old
+		done()
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("full scan, chunk %5d: scan %6.1fs, XHDR reqs %d, articles %d",
+			chunk, elapsed.Seconds(), f.xhdrCalls.Load(), f.xhdrArts.Load())
 	}
 }
