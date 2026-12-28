@@ -605,36 +605,28 @@ func (c *Conn) compressedOverviewLinesOnce(first, last int, fn func(line []byte)
 		}
 		return err
 	}
-	for {
-		line, err := reader.ReadString('\n')
-		trimmed := strings.TrimRight(line, "\r\n")
-		if trimmed == "." {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if trimmed == "" {
-			continue
-		}
-		if cbErr := fn([]byte(trimmed)); cbErr != nil {
-			return cbErr
-		}
-	}
+	return scanXZLines(reader, fn)
 }
 
 // readXZLines reads the compressed body of an accepted XZHDR or XZVER answer
 // and calls fn for every line without CRLF, in order. Both wire dialects are
 // detected by the shared compressed reader. The DATE answer pipelined behind
 // the request is consumed by the reader, so the connection stays in sync; a
-// stream the server cut surfaces as errTruncated, a callback error drains the
-// rest of the answer before it is returned (like scanBody).
+// stream the server cut surfaces as errTruncated.
 func (c *Conn) readXZLines(fn func([]byte) error) error {
 	reader, err := newCompressedLinesReader(c, c.r)
 	if err != nil {
 		return err
 	}
-	lines := bufio.NewReaderSize(reader, 128*1024)
+	return scanXZLines(bufio.NewReaderSize(reader, 128*1024), fn)
+}
+
+// scanXZLines reads decompressed lines from the compressed-lines reader of one
+// answer and calls fn for every line without CRLF, in order. A callback error
+// drains the rest of the answer before it is returned, so the connection stays
+// usable (like scanBody); ErrStop is swallowed the same way. A stream the
+// server cut surfaces as errTruncated.
+func scanXZLines(lines *bufio.Reader, fn func([]byte) error) error {
 	var cbErr error
 	for {
 		line, err := lines.ReadString('\n')
